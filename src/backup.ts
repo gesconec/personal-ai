@@ -1,0 +1,113 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+} from "node:crypto";
+import { Local } from "./local.js";
+import { Memory, type Row, type Provider } from "./memory.js";
+const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+export async function backup(db: Local, key: Buffer) {
+  const tables = await db.batch([
+    ["SELECT * FROM messages ORDER BY rowid"],
+    ["SELECT * FROM tombstones"],
+  ]);
+  const data = tables
+    .flatMap((rows, i) => rows.map((row) => JSON.stringify([i, row])))
+    .join("\n");
+  const manifest = {
+    version: 1,
+    counts: tables.map((t) => t.length),
+    sha256: hash(data),
+    created: new Date().toISOString(),
+  };
+  const nonce = randomBytes(12),
+    cipher = createCipheriv("aes-256-gcm", key, nonce);
+  const bytes = Buffer.concat([
+    cipher.update(JSON.stringify(manifest) + "\n" + data),
+    cipher.final(),
+  ]);
+  return Buffer.concat([nonce, cipher.getAuthTag(), bytes]);
+}
+export async function restore(
+  target: Local,
+  bytes: Buffer,
+  key: Buffer,
+  latest: Local,
+  provider: Provider = {},
+) {
+  const cipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));
+  cipher.setAuthTag(bytes.subarray(12, 28));
+  const [header, ...lines] = Buffer.concat([
+    cipher.update(bytes.subarray(28)),
+    cipher.final(),
+  ])
+    .toString()
+    .split("\n");
+  const manifest = JSON.parse(header);
+  const tables: Row[][] = [[], []];
+  for (const line of lines.filter(Boolean)) {
+    const [index, row] = JSON.parse(line);
+    tables[index].push(row);
+  }
+  if (
+    manifest.version !== 1 ||
+    manifest.sha256 !== hash(lines.join("\n")) ||
+    tables.some((t, i) => t.length !== manifest.counts[i])
+  )
+    throw Error("bad manifest");
+  const m = new Memory(target, provider);
+  if (
+    (
+      await m.rows(
+        "SELECT id FROM messages UNION ALL SELECT id FROM tombstones LIMIT 1",
+      )
+    ).length
+  )
+    throw Error("not empty");
+  const [current, inactive] = await latest.batch([
+    ["SELECT * FROM tombstones"],
+    ["SELECT id FROM messages WHERE active=0"],
+  ]);
+  const superseded = new Set(inactive.map((r) => r.id));
+  for (const r of [...current, ...tables[1]])
+    await m.rows(
+      "INSERT OR IGNORE INTO tombstones VALUES('local',?,?)",
+      r.id,
+      r.external_id,
+    );
+  for (const r of tables[0]) {
+    await target.batch([
+      [
+        "INSERT INTO messages SELECT 'local',?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM tombstones WHERE id=? OR external_id=?)",
+        r.id,
+        r.external_id,
+        r.body,
+        r.created,
+        r.private,
+        r.revision,
+        superseded.has(r.id) ? 0 : r.active,
+        r.id,
+        r.external_id,
+      ],
+      [
+        "INSERT INTO jobs(owner_id,id) SELECT owner_id,id FROM messages WHERE id=? AND private=0",
+        r.id,
+      ],
+    ]);
+  }
+  const { words } = await import("./memory.js");
+  for (const r of await m.rows("SELECT id,body FROM messages WHERE private=0"))
+    await m.rows(
+      "INSERT INTO terms SELECT 'local',value,? FROM json_each(?)",
+      r.id,
+      JSON.stringify(words(String(r.body))),
+    );
+  while (await m.work()) {}
+  if (
+    (await m.rows("SELECT id FROM jobs WHERE state!='done'")).length ||
+    (await m.rows("PRAGMA foreign_key_check")).length
+  )
+    throw Error("rebuild failed");
+  return manifest;
+}

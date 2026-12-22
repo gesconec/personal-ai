@@ -1,0 +1,26 @@
+{
+  "name": "personal-ai-codex",
+  "version": "1.0.0",
+  "description": "Цель: персональный ассистент одного владельца, единое ядро долговременной памяти, Telegram и личный сайт. Первый релиз — проверяемый Memory Engine, не весь Life OS сразу.",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "test": "tsc && node --experimental-sqlite --test dist/test.js",
+    "build": "tsc",
+    "check": "prettier --check src && tsc --noEmit && npm test && node dist/scan.js",
+    "cli": "node --experimental-sqlite dist/cli.js"
+  },
+  "keywords": [],
+  "author": "",
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "prettier": "3.10.3",
+    "typescript": "5.9.3"
+  },
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}
