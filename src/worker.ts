@@ -142,7 +142,12 @@ function engine(env: Env) {
         ).map((x) => x.results),
     },
     {
-      ...deepseek(env, () => reserveCall(m, Number(env.DEEPSEEK_DAILY_LIMIT))),
+      ...deepseek(
+        env,
+        env.DEEPSEEK_DAILY_LIMIT
+          ? () => reserveCall(m, Number(env.DEEPSEEK_DAILY_LIMIT))
+          : undefined,
+      ),
       ...cloudModel(env.AI),
       nearest: env.VECTORIZE
         ? (m, q) => nearest(m, env.VECTORIZE!, q)
