@@ -5,6 +5,66 @@ import { Local } from "./local.js";
 import { Memory, DailyLimit } from "./memory.js";
 import { handle } from "./worker.js";
 import { backup, restore } from "./backup.js";
+import { telegram } from "./telegram.js";
+
+test("Telegram accepts only authenticated owner DMs and records one reply on redelivery", async () => {
+  const memory = new Memory(new Local(), {
+    respond: async () => ({ answer: "Париж", ids: [] }),
+  });
+  const config = {
+    TELEGRAM_OWNER_ID: "7123",
+    TELEGRAM_WEBHOOK_SECRET: "test-webhook-secret".repeat(2),
+  };
+  const chat = { id: 7123, type: "private" };
+  const update = {
+    update_id: 18,
+    message: {
+      message_id: 42,
+      chat,
+      from: { id: 7123, is_bot: false },
+      text: "Какая столица Франции?",
+    },
+  };
+  const deliver = (message = update.message, authenticated = true) =>
+    telegram(
+      new Request("https://life.test/v1/telegram/webhook", {
+        method: "POST",
+        headers: authenticated
+          ? {
+              "X-Telegram-Bot-Api-Secret-Token": config.TELEGRAM_WEBHOOK_SECRET,
+            }
+          : {},
+        body: JSON.stringify({ ...update, message }),
+      }),
+      config,
+      memory,
+      (req) => req.json(),
+    );
+  assert.equal((await deliver(update.message, false)).status, 401);
+  assert.deepEqual(
+    await (
+      await deliver({ ...update.message, from: { id: 7124, is_bot: false } })
+    ).json(),
+    { ok: true },
+  );
+  assert.deepEqual(
+    await (
+      await deliver({ ...update.message, chat: { ...chat, type: "group" } })
+    ).json(),
+    { ok: true },
+  );
+  assert.equal((await memory.rows("SELECT id FROM messages")).length, 0);
+  const reply = await (await deliver()).json();
+  assert.equal(reply.method, "sendMessage");
+  assert.equal(reply.chat_id, 7123);
+  assert.equal(reply.text, "Париж");
+  assert.deepEqual(await (await deliver()).json(), { ok: true });
+  const dialogue = (
+    await client(memory).post("life/list", { section: "history" })
+  ).items;
+  assert.equal(dialogue.length, 2);
+  assert.equal(dialogue[0].meta.thread, dialogue[1].meta.thread);
+});
 
 function client(m: Memory) {
   const origin = "https://life.test",

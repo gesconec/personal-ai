@@ -197,7 +197,12 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       refs = active.map((r) => String(r.id));
       const unsupported =
         refs.length !== result.ids.length ||
-        (question && search.route !== "none" && !refs.length);
+        (question &&
+          /(?:\bmy\b|\bmine\b|(?:^|[^\p{L}])(?:мой|моя|моё|мое|мои|моего|моей|мою|моих|меня|мне|ჩემი|ჩემს)(?!\p{L}))/iu.test(
+            query,
+          ) &&
+          search.route !== "none" &&
+          !refs.length);
       answer = unsupported
         ? localized(
             "В памяти пока нет подтверждения. Уточните вопрос или добавьте запись.",
