@@ -26,7 +26,9 @@ interface Prepared {
 interface Env extends TelegramConfig {
   TELEGRAM_BOT_TOKEN?: string;
   VECTORIZE?: Index;
-  AI?: { run(model: string, inputs: { text: string[] }): Promise<unknown> };
+  AI?: {
+    run(model: string, inputs: Record<string, unknown>): Promise<unknown>;
+  };
   DB: {
     prepare(sql: string): Prepared;
     batch(s: Prepared[]): Promise<{ results: Row[] }[]>;

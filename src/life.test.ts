@@ -694,6 +694,78 @@ test("Telegram accepts only authenticated owner DMs and records one reply on red
   assert.equal(dialogue[0].meta.thread, dialogue[1].meta.thread);
 });
 
+test("Telegram transcribes owner voice messages and echoes the recognized text", async () => {
+  const memory = new Memory(new Local(), {
+    respond: async ({ query }) => ({ answer: "Ответ на: " + query, ids: [] }),
+  });
+  const config = {
+    TELEGRAM_OWNER_ID: "7123",
+    TELEGRAM_WEBHOOK_SECRET: "test-webhook-secret".repeat(2),
+    TELEGRAM_BOT_TOKEN: "test-bot-token",
+    AI: {
+      run: async (model: string, inputs: Record<string, unknown>) => {
+        assert.equal(model, "@cf/openai/whisper-large-v3-turbo");
+        assert.ok(Array.isArray(inputs.audio));
+        return { text: "Какая столица Франции?" };
+      },
+    },
+  };
+  const chat = { id: 7123, type: "private" };
+  const deliver = (message: unknown) =>
+    telegram(
+      new Request("https://life.test/v1/telegram/webhook", {
+        method: "POST",
+        headers: {
+          "X-Telegram-Bot-Api-Secret-Token": config.TELEGRAM_WEBHOOK_SECRET,
+        },
+        body: JSON.stringify({ update_id: 19, message }),
+      }),
+      config,
+      memory,
+      (req) => req.json(),
+    );
+  const network = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (url: unknown) => {
+      const u = String(url);
+      if (u.includes("/getFile"))
+        return Response.json({
+          ok: true,
+          result: { file_path: "voice/file_1.oga" },
+        });
+      if (u.includes("/file/bot"))
+        return new Response(new Uint8Array([1, 2, 3, 4]));
+      throw new Error("unexpected fetch " + u);
+    }) as typeof globalThis.fetch;
+    const reply = await (
+      await deliver({
+        message_id: 43,
+        chat,
+        from: { id: 7123, is_bot: false },
+        voice: { file_id: "voice-file-1", duration: 3, file_size: 1000 },
+      })
+    ).json();
+    assert.equal(reply.method, "sendMessage");
+    assert.match(reply.text, /Распознал: «Какая столица Франции\?»/);
+    assert.match(reply.text, /Ответ на: Какая столица Франции\?/);
+    const tooLong = await (
+      await deliver({
+        message_id: 44,
+        chat,
+        from: { id: 7123, is_bot: false },
+        voice: { file_id: "voice-file-2", duration: 400 },
+      })
+    ).json();
+    assert.match(tooLong.text, /слишком длинное/);
+  } finally {
+    globalThis.fetch = network;
+  }
+  const [userMsg] = await memory.rows(
+    "SELECT body FROM messages WHERE json_extract(meta,'$.kind')='user'",
+  );
+  assert.equal(userMsg.body, "Какая столица Франции?");
+});
+
 function client(m: Memory) {
   const origin = "https://life.test",
     key = randomBytes(32).toString("hex");

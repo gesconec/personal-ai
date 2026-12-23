@@ -5,6 +5,10 @@ import { Failure, type Memory } from "./memory.js";
 export interface TelegramConfig {
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_OWNER_ID?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  AI?: {
+    run(model: string, inputs: Record<string, unknown>): Promise<unknown>;
+  };
 }
 
 const telegramId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -14,7 +18,14 @@ const telegramUpdate = z.object({
     message_id: telegramId,
     from: z.object({ id: telegramId, is_bot: z.literal(false) }),
     chat: z.object({ id: telegramId, type: z.literal("private") }),
-    text: z.string().trim(),
+    text: z.string().trim().optional(),
+    voice: z
+      .object({
+        file_id: z.string(),
+        duration: z.number().nonnegative(),
+        file_size: z.number().nonnegative().optional(),
+      })
+      .optional(),
   }),
 });
 const headers = { "Cache-Control": "no-store" };
@@ -51,6 +62,52 @@ async function stableId(value: string) {
   ].join("-");
 }
 
+const VOICE_MAX_SECONDS = 300;
+const VOICE_MAX_BYTES = 4 * 1024 * 1024;
+
+async function transcribeVoice(
+  config: TelegramConfig,
+  voice: { file_id: string },
+): Promise<string | null> {
+  const token = config.TELEGRAM_BOT_TOKEN;
+  const ai = config.AI;
+  if (!token || !ai) return null;
+  try {
+    const info = await fetch(
+      "https://api.telegram.org/bot" +
+        token +
+        "/getFile?file_id=" +
+        encodeURIComponent(voice.file_id),
+      { redirect: "manual", signal: AbortSignal.timeout(10000) },
+    );
+    const meta = z
+      .object({
+        ok: z.literal(true),
+        result: z.object({ file_path: z.string() }),
+      })
+      .safeParse(await info.json());
+    if (!meta.success) return null;
+    const file = await fetch(
+      "https://api.telegram.org/file/bot" +
+        token +
+        "/" +
+        meta.data.result.file_path,
+      { redirect: "manual", signal: AbortSignal.timeout(20000) },
+    );
+    if (!file.ok) return null;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (!bytes.length || bytes.length > VOICE_MAX_BYTES) return null;
+    const result = z.object({ text: z.string() }).safeParse(
+      await ai.run("@cf/openai/whisper-large-v3-turbo", {
+        audio: Array.from(bytes),
+      }),
+    );
+    return result.success ? result.data.text.trim() || null : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function telegram(
   req: Request,
   config: TelegramConfig,
@@ -77,9 +134,8 @@ export async function telegram(
   const ack = () => Response.json({ ok: true }, { headers });
   if (!update.success) return ack();
   const { message } = update.data;
-  const { chat, from, text, message_id } = message;
-  if (String(from.id) !== owner || String(chat.id) !== owner || !text)
-    return ack();
+  const { chat, from, message_id } = message;
+  if (String(from.id) !== owner || String(chat.id) !== owner) return ack();
 
   const send = (answer: string) =>
     Response.json(
@@ -92,6 +148,26 @@ export async function telegram(
       },
       { headers },
     );
+
+  let text = message.text ?? "";
+  let voice = false;
+  if (!text && message.voice) {
+    if (!config.TELEGRAM_BOT_TOKEN || !config.AI)
+      return send("Голосовые пока не настроены. Напиши текстом.");
+    if (message.voice.duration > VOICE_MAX_SECONDS)
+      return send("Голосовое слишком длинное — до 5 минут.");
+    if ((message.voice.file_size ?? 0) > VOICE_MAX_BYTES)
+      return send("Голосовое слишком большое.");
+    const transcribed = await transcribeVoice(config, message.voice);
+    if (!transcribed)
+      return send(
+        "Не удалось распознать голосовое. Попробуй ещё раз или напиши текстом.",
+      );
+    text = transcribed;
+    voice = true;
+  }
+  if (!text) return ack();
+
   if (/^\/(?:start|help)(?:@\w+)?(?:\s|$)/i.test(text))
     return send(
       "Привет! Это ассистент Life OS. Напиши вопрос или то, что нужно запомнить. Наш диалог появится в разделе «Диалоги» на сайте.",
@@ -115,7 +191,9 @@ export async function telegram(
       "UPDATE messages SET meta=json_set(meta,'$.telegramDelivered',1) WHERE id=? AND active=1 AND json_extract(meta,'$.kind')='assistant' AND json_extract(meta,'$.telegramDelivered') IS NULL RETURNING body",
       reply.id,
     );
-    return saved ? send(String(saved.body)) : ack();
+    if (!saved) return ack();
+    const answer = String(saved.body);
+    return send(voice ? "Распознал: «" + text + "»\n\n" + answer : answer);
   } catch (error) {
     if (error instanceof Failure && error.code === 422)
       return send(
