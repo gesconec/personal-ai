@@ -1,0 +1,10 @@
+{
+ "name":"personal-ai-memory-staging",
+ "main":"src/worker.ts",
+ "compatibility_date":"2025-10-01",
+ "workers_dev":true,
+ "preview_urls":false,
+ "d1_databases":[{"binding":"DB","database_name":"personal-ai-memory-staging","database_id":"dd9ef923-29a4-44ce-a8cc-ed69f0564c9e","migrations_dir":"migrations"}],
+ "ai":{"binding":"AI"},
+ "triggers":{"crons":["*/5 * * * *"]}
+}

@@ -12,3 +12,6 @@ jobs:
           node-version: 22.22.0
       - run: npm ci --ignore-scripts
       - run: npm run check
+      - run: npm run smoke
+        env:
+          WRANGLER_SEND_METRICS: "false"

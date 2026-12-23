@@ -9,3 +9,5 @@ dist/
 data/
 *.log
 login.ps1
+login-local.cmd
+*.dpapi
