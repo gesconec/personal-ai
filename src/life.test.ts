@@ -7,6 +7,115 @@ import { handle } from "./worker.js";
 import { backup, restore } from "./backup.js";
 import { telegram } from "./telegram.js";
 import { type Dialogue } from "./life.js";
+import { deliverReminders } from "./reminders.js";
+
+test("reminder requests create the selected section once and show their time on home", async () => {
+  const memory = new Memory(
+    new Local(),
+    {
+      planReminder: async ({ query }) => {
+        if (query.includes("выставка"))
+          return {
+            kind: "event",
+            title: "Выставка",
+            date: "2026-01-14",
+            time: "16:00",
+          };
+        if (query.includes("звонок"))
+          return {
+            kind: "task",
+            title: "Звонок",
+            date: "2026-01-14",
+            time: "17:00",
+          };
+        return null;
+      },
+    },
+    () => Date.UTC(2026, 0, 13, 10),
+  );
+  const { post } = client(memory);
+  const thread = id();
+  for (const query of [
+    "Запланируй встречу, выставка завтра",
+    "Создай задачу, звонок завтра",
+    "Напомни завтра в 18:00 забрать заказ",
+  ]) {
+    const payload = { thread, key: id(), query, zone: "Asia/Tbilisi" };
+    const reply = await post("life/talk", payload);
+    assert.equal((await post("life/talk", payload)).id, reply.id);
+  }
+  const home = await post("life/list", { section: "home" });
+  assert.deepEqual(
+    home.notifications.map((r: { kind: string }) => r.kind),
+    ["event", "task", "reminder"],
+  );
+  assert.equal(home.notifications[2].due, Date.UTC(2026, 0, 14, 14));
+  await post("life/talk", {
+    thread,
+    key: id(),
+    query: "Напомни забрать куртку",
+  });
+  assert.equal((await post("life/notifications")).length, 3);
+});
+
+test("reminder delivery retries failures, ignores cancelled times and sends one notification per schedule", async () => {
+  let now = Date.UTC(2026, 0, 13, 10);
+  const db = new Local();
+  const memory = new Memory(db, {}, () => now);
+  const { post } = client(memory);
+  const base = {
+    date: "2026-01-13",
+    time: "15:00",
+    zone: "Asia/Tbilisi",
+    private: true,
+    notify: true,
+  };
+  const task = { ...base, kind: "task", body: "Тестовая задача" };
+  const created = await post("life/save", { ...task, key: id() });
+  await post("life/save", {
+    ...task,
+    key: id(),
+    revision: created.id,
+    done: true,
+  });
+  const event = { ...base, kind: "event", body: "Тестовое событие" };
+  const initial = await post("life/save", { ...event, key: id() });
+  await post("life/save", {
+    ...event,
+    key: id(),
+    revision: initial.id,
+    time: "16:00",
+  });
+  const received: string[] = [];
+  const send = async (title: string) => {
+    assert.equal(title, "Тестовое событие");
+    received.push(title);
+  };
+  now = Date.UTC(2026, 0, 13, 11);
+  await deliverReminders(memory, send);
+  assert.equal(received.length, 0);
+  now = Date.UTC(2026, 0, 13, 12);
+  let errors = 0;
+  await deliverReminders(memory, async () => {
+    errors++;
+    throw Error("Temporary failure");
+  });
+  assert.equal(errors, 1);
+  await deliverReminders(memory, send);
+  assert.equal(received.length, 0);
+  now += 5 * 60000;
+  await Promise.all([
+    deliverReminders(memory, send),
+    deliverReminders(memory, send),
+  ]);
+  assert.equal(received.length, 1);
+  assert.equal((await post("life/notifications"))[0].status, "sent");
+  const archiveKey = randomBytes(32);
+  const copy = new Local();
+  await restore(copy, await backup(db, archiveKey), archiveKey, new Local());
+  await deliverReminders(new Memory(copy, {}, () => now), send);
+  assert.equal(received.length, 1);
+});
 
 test("financial assistant access is opt-in and revocable without putting entries into memory search", async () => {
   const received: Parameters<Dialogue>[0][] = [];

@@ -113,11 +113,18 @@ const sections = {
     "Сохраните карту лояльности и открывайте её код одним касанием.",
   ],
   timeline: ["Хронология", "clock-3"],
+  reminder: [
+    "Напоминания",
+    "bell",
+    "Новое напоминание",
+    "Создайте напоминание или попросите об этом ассистента.",
+  ],
   other: ["Остальные", "grid-2x2"],
   settings: ["Настройки", "settings"],
 };
 let accounts = {},
-  selection = {};
+  selection = {},
+  notifications = [];
 const keys = Object.keys(sections).slice(0, -2);
 const types = keys.filter((k) => sections[k][2]);
 const defaults = () => ({
@@ -181,14 +188,18 @@ async function api(path, body = {}) {
     );
   }
   if (!response.ok)
-    throw Error(
-      {
-        400: "Проверьте заполненные поля.",
-        413: "Файл слишком большой. Выберите изображение меньшего размера.",
-        409: "Запись уже изменилась. Обновите страницу.",
-        423: "В истории машины есть расходы или обслуживание. Можно отметить её как прежнюю.",
-        422: "Похоже, текст содержит секрет. Уберите его из сообщения.",
-      }[response.status] || "Не удалось выполнить запрос. Попробуйте ещё раз.",
+    throw Object.assign(
+      Error(
+        {
+          400: "Проверьте заполненные поля.",
+          413: "Файл слишком большой. Выберите изображение меньшего размера.",
+          409: "Запись уже изменилась. Обновите страницу.",
+          423: "В истории машины есть расходы или обслуживание. Можно отметить её как прежнюю.",
+          422: "Похоже, текст содержит секрет. Уберите его из сообщения.",
+        }[response.status] ||
+          "Не удалось выполнить запрос. Попробуйте ещё раз.",
+      ),
+      { status: response.status },
     );
   return response.json();
 }
@@ -198,6 +209,7 @@ function login() {
   $(".lightbox")?.remove();
   backStack.length = 0;
   accounts = {};
+  notifications = [];
   selection = {};
   modal.close();
   modal.replaceChildren();
@@ -226,6 +238,7 @@ async function load(more = false, section = page) {
   });
   rows = more ? [...rows, ...data.items] : data.items;
   if (data.cars) accounts = data;
+  if (data.notifications) notifications = data.notifications;
   next = data.next;
   if (!more) {
     pref = data.settings || defaults();
@@ -389,6 +402,7 @@ function home() {
     "</h1>" +
     btn("page:chat", "Спросить ассистента", "sparkles") +
     "</section>" +
+    notificationsCard(true) +
     reminders(true) +
     '<div class="between section"><h2>Мой день</h2>' +
     btn("widgets", "Настроить", "sliders-horizontal", "link") +
@@ -482,6 +496,66 @@ function maintenanceLines(car) {
     })
     .join("");
 }
+function notificationsCard(homePage = false) {
+  const names = {
+    task: "Задачи",
+    event: "Календарь",
+    reminder: "Отдельное напоминание",
+  };
+  const visible = homePage ? notifications.slice(0, 6) : notifications;
+  return (
+    '<section class="card section" id="notifications"><div class="between wrap"><h2>Напоминания</h2><div class="flex wrap">' +
+    (homePage ? btn("page:reminder", "Все", "arrow-right", "link") : "") +
+    btn("new:reminder", "Добавить", "plus", "link") +
+    "</div></div>" +
+    (visible.length
+      ? visible
+          .map((n) => {
+            const status =
+              n.status === "sent"
+                ? "Отправлено"
+                : n.status === "failed"
+                  ? "Не доставлено"
+                  : n.due <= Date.now()
+                    ? "Ожидает отправки"
+                    : "Запланировано";
+            return btn(
+              "source:" + n.id,
+              '<span class="notification-icon">' +
+                icons(
+                  n.kind === "event"
+                    ? "calendar-days"
+                    : n.kind === "task"
+                      ? "circle-check"
+                      : "bell",
+                ) +
+                "</span><span><b>" +
+                esc(n.title) +
+                "</b><small>" +
+                esc(names[n.kind]) +
+                " · " +
+                esc(
+                  date(n.due, {
+                    day: "numeric",
+                    month: "short",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  }),
+                ) +
+                '</small></span><small class="' +
+                (n.status === "failed" ? "debit" : "") +
+                '">' +
+                status +
+                "</small>",
+              "",
+              "notification-row",
+            );
+          })
+          .join("")
+      : '<p class="soft">Пока нет запланированных напоминаний.</p>') +
+    "</section>"
+  );
+}
 function reminders(homePage = false) {
   const service = homePage
     ? (accounts.cars || [])
@@ -512,7 +586,9 @@ function reminders(homePage = false) {
     )
     .join("");
   return service || payments
-    ? '<section class="card section notices"><h2>Напоминания</h2>' +
+    ? '<section class="card section notices"><h2>' +
+        (homePage ? "Платежи и обслуживание" : "Напоминания") +
+        "</h2>" +
         payments +
         service +
         "</section>"
@@ -771,7 +847,19 @@ function garage(list) {
 function listing(k) {
   const list = items(k);
   if (k === "finance") return finances(list);
+  if (k === "reminder")
+    return notificationsCard() + listingReminderHistory(list);
   return library.screen(k, list, garage);
+}
+function listingReminderHistory(list) {
+  const shown = list.filter(
+    (r) => r.meta.done || !notifications.some((n) => n.id === r.id),
+  );
+  return shown.length
+    ? '<div class="section"><h2>Другие отдельные напоминания</h2>' +
+        cards(shown) +
+        "</div>"
+    : "";
 }
 function refreshResults() {
   const node = $("#section-list");
@@ -1222,14 +1310,22 @@ async function openEditor(k, r, vehicle) {
           ) +
           "</select></label>"
         : "") +
-      (["task", "event"].includes(k)
+      (["task", "event", "reminder"].includes(k)
         ? '<div class="date-picks">' +
           btn("day:0", "Сегодня", "", "chip") +
           btn("day:1", "Завтра", "", "chip") +
           btn("day:7", "Через неделю", "", "chip") +
           "</div>"
         : "") +
-      (["event", "task", "document", "card", "person", "goal"].includes(k)
+      ([
+        "event",
+        "task",
+        "reminder",
+        "document",
+        "card",
+        "person",
+        "goal",
+      ].includes(k)
         ? '<div class="two">' +
           field(
             ["document", "card"].includes(k)
@@ -1250,10 +1346,15 @@ async function openEditor(k, r, vehicle) {
                   ? localDay()
                   : ""),
             "date",
-            k === "event" ? "required" : "",
+            ["event", "reminder"].includes(k) ? "required" : "",
           ) +
-          (["event", "task"].includes(k)
-            ? field("Время", "time", a.time, "time")
+          (["event", "task", "reminder"].includes(k)
+            ? field(
+                "Время",
+                "time",
+                a.time || (k === "reminder" ? "09:00" : ""),
+                "time",
+              )
             : "") +
           "</div>"
         : "") +
@@ -1287,7 +1388,17 @@ async function openEditor(k, r, vehicle) {
           "<small>В гараже показываем наибольший пробег из карточки и связанных расходов.</small>" +
           check("Прежний автомобиль", "former", a.former)
         : "") +
-      (k === "task" ? check("Выполнено", "done", a.done) : "") +
+      (["task", "event"].includes(k)
+        ? check("Напомнить в указанное время", "notify", a.notify) +
+          "<small>При пустом времени напоминание придёт в 09:00.</small>"
+        : k === "reminder"
+          ? "<small>Часовой пояс · " +
+            esc(a.reminderZone || pref.zone) +
+            "</small>"
+          : "") +
+      (["task", "reminder"].includes(k)
+        ? check("Выполнено", "done", a.done)
+        : "") +
       (k === "note"
         ? '<div class="flex wrap">' +
           check("Закрепить", "pinned", a.pinned) +
@@ -1305,7 +1416,7 @@ async function openEditor(k, r, vehicle) {
         : check(
             "Личная запись, скрыть от ИИ",
             "private",
-            r ? r.private : ["document", "car"].includes(k),
+            r ? r.private : ["document", "car", "reminder"].includes(k),
           )) +
       '<button class="primary">Сохранить</button></form>',
   );
@@ -1370,6 +1481,14 @@ async function view(r, processNow = false) {
       "</div>" +
       (a.photo && r.active
         ? '<button type="button" class="pass-photo" aria-label="Развернуть изображение карты" disabled>Загрузка изображения…</button><small>Нажмите на изображение для показа на весь экран</small>'
+        : "") +
+      (a.notify && r.active && (a.kind === "reminder" || a.kind === "task")
+        ? btn(
+            "tickModal:" + r.id,
+            a.done ? "Вернуть" : "Отметить выполненным",
+            "check",
+            "link",
+          )
         : "") +
       (a.progress != null
         ? '<progress max="100" value="' + a.progress + '"></progress>'
@@ -1495,7 +1614,7 @@ async function preferences(value) {
   render();
 }
 async function persist(r, changes) {
-  const { kind, ...data } = r.meta;
+  const { kind, reminderKey, reminderDue, reminderZone, ...data } = r.meta;
   const saved = await api("save", {
     key: id(),
     revision: r.id,
@@ -1540,6 +1659,7 @@ async function navigate(k, filter = {}, restore = false) {
   if (restore) Object.assign(library.state(), backStack.at(-1)?.scope);
   if (filter.flow) chartFlow = filter.flow;
   if (data.cars) accounts = data;
+  if (data.notifications) notifications = data.notifications;
   rows = data.items;
   next = data.next;
   pref = data.settings || defaults();
@@ -1769,6 +1889,9 @@ async function act(action) {
     }
     case "tick":
       return persist(r, { done: !r.meta.done });
+    case "tickModal":
+      modal.close();
+      return persist(r, { done: !r.meta.done });
     case "edit":
       return openEditor(r.meta.kind === "user" ? "memory" : r.meta.kind, r);
     case "view":
@@ -1978,7 +2101,7 @@ async function submit(form) {
     status.textContent = "Ассистент ищет ответ…";
     $(".chatlog").append(status);
     try {
-      await api("talk", { thread, key, query });
+      await api("talk", { thread, key, query, zone: pref.zone });
       draftKey = null;
       await load();
       render();
@@ -2028,7 +2151,7 @@ async function submit(form) {
       if (!confirm("Разрешить передачу этой записи ИИ?")) return;
       body.share = true;
     }
-    for (const k of ["pinned", "done", "former", "archived"])
+    for (const k of ["pinned", "done", "former", "archived", "notify"])
       if (k in body) body[k] = true;
     for (const key of ["wallet", "folder", "category", "plate"])
       if (key in body) body[key] = body[key].trim();
@@ -2045,6 +2168,10 @@ async function submit(form) {
       "year",
     ])
       if (body[k] === "") delete body[k];
+    if (body.notify || body.kind === "reminder") {
+      if (!body.date) throw Error("Выберите дату напоминания.");
+      body.zone = pref.zone;
+    }
     for (const k of ["mileage", "progress", "year"])
       if (k in body) body[k] = Number(body[k]);
     if (body.amount != null) {
@@ -2076,7 +2203,15 @@ async function submit(form) {
       delete body.amount;
       body.currency = body.currency.toUpperCase();
     }
-    await api("save", body);
+    try {
+      await api("save", body);
+    } catch (e) {
+      if (e.status === 422 && (body.notify || body.kind === "reminder"))
+        throw Error(
+          "Укажите время напоминания в будущем. Проверьте часовой пояс в настройках.",
+        );
+      throw e;
+    }
     modal.close();
     const calendarOpen =
       body.kind === "event" && library.state().tab === "month";
@@ -2306,4 +2441,16 @@ modal.addEventListener("cancel", (e) => {
 modal.addEventListener("close", () => {
   if (!modal.open) modal.replaceChildren();
 });
+setInterval(async () => {
+  const panel = $("#notifications");
+  if (!panel || document.hidden || modal.open || pending) return;
+  try {
+    const result = await api("notifications");
+    if (panel !== $("#notifications") || modal.open || pending) return;
+    notifications = result;
+    panel.outerHTML = notificationsCard(page === "home");
+  } catch {
+    // The existing panel stays available when the network is interrupted.
+  }
+}, 60000);
 boot();

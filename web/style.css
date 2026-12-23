@@ -720,6 +720,46 @@ header {
 .reminder span {
   font-size: 14px;
 }
+.notification-row {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  justify-content: start;
+  width: 100%;
+  padding: 9px 6px;
+  gap: 10px;
+}
+.notification-row span,
+.notification-row small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.notification-row b,
+.notification-row span > small {
+  display: block;
+}
+.notification-icon {
+  display: grid;
+  place-items: center;
+  background: var(--tint);
+  color: var(--accent);
+  height: 36px;
+  border-radius: 11px;
+}
+#notifications > p {
+  margin-top: 8px;
+}
+@media (max-width: 540px) {
+  .notification-row {
+    grid-template-columns: 32px minmax(0, 1fr);
+    row-gap: 0;
+  }
+  .notification-row > small {
+    grid-column: 2;
+  }
+  .notification-icon {
+    height: 32px;
+  }
+}
 @media (max-width: 540px) {
   .finance-actions {
     display: grid;

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { life, type Dialogue } from "./life.js";
 import { telegram, type TelegramConfig } from "./telegram.js";
+import { deliverReminders, reminderDraft } from "./reminders.js";
 import { issueCode, login, session } from "./auth.js";
 import { type Index, nearest, sync } from "./vectorize.js";
 import {
@@ -18,6 +19,7 @@ interface Prepared {
   bind(...args: unknown[]): Prepared;
 }
 interface Env extends TelegramConfig {
+  TELEGRAM_BOT_TOKEN?: string;
   VECTORIZE?: Index;
   AI?: { run(model: string, inputs: { text: string[] }): Promise<unknown> };
   DB: {
@@ -71,6 +73,15 @@ export function deepseek(
     return JSON.parse(payload.choices[0].message.content);
   }
   return {
+    planReminder: async (input) =>
+      reminderDraft
+        .nullable()
+        .parse(
+          await ask(
+            "The user explicitly asked to create a reminder. Output a JSON object with kind, title, date, time. Choose task for a to-do to complete, event for a scheduled appointment or a request to put it on the calendar, and reminder for an alert only. Honor an explicit choice. Use a concise title in the user’s language. Resolve dates relative to the given local now and zone. Return date as YYYY-MM-DD or null if missing or ambiguous. Return time as HH:MM in 24-hour local time or null if no time was specified. For an ambiguous requested time set date to null. Never make up a date.",
+            input,
+          ),
+        ),
     respond: async (input) =>
       z
         .strictObject({
@@ -301,6 +312,37 @@ export default {
   },
   async scheduled(_: unknown, env: Env) {
     const m = engine(env);
+    const token = env.TELEGRAM_BOT_TOKEN;
+    const owner = env.TELEGRAM_OWNER_ID;
+    if (token && owner?.match(/^\d+$/))
+      await deliverReminders(m, async (title, kind) => {
+        const heading =
+          kind === "event"
+            ? "Календарь"
+            : kind === "task"
+              ? "Задача"
+              : "Напоминание";
+        const result = await fetch(
+          "https://api.telegram.org/bot" + token + "/sendMessage",
+          {
+            method: "POST",
+            redirect: "error",
+            signal: AbortSignal.timeout(6000),
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              chat_id: owner,
+              text: heading + "\n" + title,
+              link_preview_options: { is_disabled: true },
+            }),
+          },
+        );
+        if (
+          !result.ok ||
+          !z.object({ ok: z.literal(true) }).safeParse(await result.json())
+            .success
+        )
+          throw new Error("Telegram did not accept the reminder");
+      });
     for (let i = 0; i < 5 && (await m.work()); i++) {}
     if (env.VECTORIZE) await sync(m, env.VECTORIZE);
   },

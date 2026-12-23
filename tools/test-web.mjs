@@ -150,6 +150,14 @@ try {
   await one("[name=code]").fill(code.code);
   await click("#login button");
   await visible(".hero");
+  await act("new:reminder");
+  await one("#edit textarea").fill("Проверка напоминания на главной");
+  await one("#edit [name=date]").fill("2099-01-01");
+  await one("#edit [name=time]").fill("18:00");
+  await click("#edit .primary");
+  await visible(
+    '#notifications .notification-row:has-text("Проверка напоминания на главной")',
+  );
   await snapshot("home");
   await act("page:other");
   await act("page:car");

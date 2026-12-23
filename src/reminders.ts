@@ -1,0 +1,222 @@
+import { z } from "zod";
+import { Failure, type Memory } from "./memory.js";
+
+export const reminderKinds = ["task", "event", "reminder"] as const;
+export const isReminderKind = (kind: string) =>
+  reminderKinds.some((value) => value === kind);
+export const zoneSchema = z
+  .string()
+  .max(70)
+  .refine((zone) => {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: zone });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+export const reminderDraft = z.strictObject({
+  kind: z.enum(reminderKinds),
+  title: z.string().trim().min(1).max(240),
+  date: z.iso.date().nullable(),
+  time: z
+    .string()
+    .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+    .nullable(),
+});
+type Draft = z.infer<typeof reminderDraft>;
+export type ReminderPlanner = (input: {
+  query: string;
+  now: string;
+  zone: string;
+}) => Promise<Draft | null>;
+export const reminderRequest = (query: string) =>
+  /^(?:пожалуйста[, ]+)?(?:поставь|создай|добавь|запланируй|назначь|установи|запиши|организуй)(?!\p{L})/iu.test(
+    query,
+  )
+    ? /задач|календар|событи|встреч|напоминан|уведомлен/iu.test(query)
+    : /^(?:пожалуйста[, ]+)?(?:просто\s+напомни|напомни(?!\s+(?:как|где|кто|почему|сколько|како[йеяе]))|remind me|(?:create|add|schedule) (?:a |an )?(?:task|event|reminder|meeting)|შემახსენე|დაამატე.{0,20}(?:შეხვედრ|დავალებ|შეხსენებ))/iu.test(
+        query,
+      );
+
+export function localClock(ms: number, zone: string) {
+  const parts = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: zone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(ms);
+  const values = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return (
+    values.year +
+    "-" +
+    values.month +
+    "-" +
+    values.day +
+    "T" +
+    values.hour +
+    ":" +
+    values.minute
+  );
+}
+export function reminderTimestamp(date: string, time: string, zone: string) {
+  const local = date + "T" + time.slice(0, 5);
+  const naive = Date.parse(local + "Z");
+  const offsets = new Set(
+    [-86400000, 0, 86400000].map(
+      (delta) =>
+        Date.parse(localClock(naive + delta, zone) + "Z") - naive - delta,
+    ),
+  );
+  const possible = [...offsets]
+    .map((offset) => naive - offset)
+    .filter((ms) => localClock(ms, zone) === local)
+    .sort((a, b) => a - b);
+  if (!possible.length) throw new Failure(422);
+  return possible[0];
+}
+
+export async function interpretReminder(
+  query: string,
+  now: number,
+  zone: string,
+  planner?: ReminderPlanner,
+): Promise<Draft | null> {
+  const local = localClock(now, zone);
+  if (planner) {
+    try {
+      const parsed = await planner({ query, now: local, zone });
+      if (parsed) return reminderDraft.parse(parsed);
+    } catch {
+      // Common date and time formats remain available without the model.
+    }
+  }
+  const iso = query.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0];
+  const dayWord = query.match(
+    /послезавтра|завтра|сегодня|tomorrow|today|ხვალ|დღეს/iu,
+  )?.[0];
+  const time = query
+    .match(/(?<!\d)([01]?\d|2[0-3])[:.]([0-5]\d)(?!\d)/)
+    ?.slice(1)
+    .map((n) => n.padStart(2, "0"))
+    .join(":");
+  const delay = query.match(
+    /(?:через|\bin)\s+(\d{1,4})\s*(мин\p{L}*|час\p{L}*|minutes?\b|hours?\b)/iu,
+  );
+  let date = iso ?? null;
+  let clock = time ?? null;
+  if (!date && dayWord) {
+    const day = new Date(local.slice(0, 10) + "T12:00:00Z");
+    day.setUTCDate(
+      day.getUTCDate() +
+        (/послезавтра/iu.test(dayWord)
+          ? 2
+          : /завтра|tomorrow|ხვალ/iu.test(dayWord)
+            ? 1
+            : 0),
+    );
+    date = day.toISOString().slice(0, 10);
+  }
+  if (!date && delay && Number(delay[1]) > 0) {
+    const multiplier = /час|hour/iu.test(delay[2]) ? 60 : 1;
+    const target = localClock(
+      now + Number(delay[1]) * multiplier * 60000,
+      zone,
+    );
+    [date, clock] = target.split("T");
+  }
+  if (!date && clock) date = local.slice(0, 10);
+  const kind = /просто напомни|отдельн\p{L}* напоминан/iu.test(query)
+    ? "reminder"
+    : /встреч|календар|событи|meeting|event|შეხვედრ/iu.test(query)
+      ? "event"
+      : /задач|task|დავალებ/iu.test(query)
+        ? "task"
+        : "reminder";
+  let title = query.replace(
+    /^(?:пожалуйста[, ]+)?(?:просто\s+)?(?:напомни(?:\s+мне)?|remind me|შემახსენე)[,\s]+/iu,
+    "",
+  );
+  if (dayWord) title = title.replace(dayWord, "");
+  if (delay) title = title.replace(delay[0], "");
+  if (iso) title = title.replace(iso, "");
+  if (time)
+    title = title.replace(
+      /(?:\s(?:в|at)\s*)?(?<!\d)([01]?\d|2[0-3])[:.]([0-5]\d)(?!\d)/iu,
+      "",
+    );
+  const parsed = reminderDraft.safeParse({
+    kind,
+    title: title
+      .replace(/\s{2,}/g, " ")
+      .trim()
+      .slice(0, 240),
+    date,
+    time: clock,
+  });
+  return parsed.success ? parsed.data : null;
+}
+
+const due = "json_extract(m.meta,'$.reminderDue')";
+const schedule = "json_extract(m.meta,'$.reminderKey')";
+const eligible = `m.owner_id='local' AND m.active=1 AND ${due} IS NOT NULL AND coalesce(json_extract(m.meta,'$.done'),0)=0 AND coalesce(json_extract(m.meta,'$.archived'),0)=0`;
+export const remindersForHome = (m: Memory) =>
+  m.rows(
+    `SELECT m.id,substr(m.body,1,150) AS title,json_extract(m.meta,'$.kind') AS kind,${due} AS due,coalesce(d.status,'waiting') AS status
+ FROM messages m LEFT JOIN reminder_delivery d ON d.schedule=${schedule}
+ WHERE ${eligible} AND (d.status IS NULL OR d.status<>'sent' OR ${due}>?) ORDER BY ${due},m.rowid LIMIT 24`,
+    m.now() - 7 * 86400000,
+  );
+
+export async function deliverReminders(
+  m: Memory,
+  send: (title: string, kind: string) => Promise<void>,
+) {
+  const rows = await m.rows(
+    `SELECT m.id,${schedule} AS schedule FROM messages m LEFT JOIN reminder_delivery d ON d.schedule=${schedule}
+  WHERE ${eligible} AND ${due}<=? AND (d.schedule IS NULL OR (d.status='waiting' AND d.next_at<=?))
+  ORDER BY ${due} LIMIT 10`,
+    m.now(),
+    m.now(),
+  );
+  for (const row of rows) {
+    const lease = crypto.randomUUID();
+    const [claim] = await m.rows(
+      `INSERT INTO reminder_delivery(schedule,status,attempts,next_at,lease)
+   SELECT ?,'waiting',1,?,? WHERE EXISTS(SELECT 1 FROM messages m WHERE m.id=? AND ${eligible} AND ${due}<=?)
+   ON CONFLICT(schedule) DO UPDATE SET attempts=attempts+1,next_at=excluded.next_at,lease=excluded.lease
+   WHERE status='waiting' AND next_at<=? RETURNING attempts`,
+      row.schedule,
+      m.now() + 120000,
+      lease,
+      row.id,
+      m.now(),
+      m.now(),
+    );
+    if (!claim) continue;
+    const [current] = await m.rows(
+      `SELECT substr(m.body,1,800) AS title,json_extract(m.meta,'$.kind') AS kind FROM messages m WHERE ${eligible} AND ${schedule}=? AND ${due}<=?`,
+      row.schedule,
+      m.now(),
+    );
+    if (!current) continue;
+    let delivered = false;
+    try {
+      await send(String(current.title), String(current.kind));
+      delivered = true;
+    } catch {
+      // Keep the reminder visible and retry a failed delivery.
+    }
+    const attempt = Number(claim.attempts);
+    await m.rows(
+      "UPDATE reminder_delivery SET status=?,next_at=?,lease=NULL WHERE schedule=? AND lease=?",
+      delivered ? "sent" : attempt >= 5 ? "failed" : "waiting",
+      m.now() + Math.min(60, attempt * 5) * 60000,
+      row.schedule,
+      lease,
+    );
+  }
+}

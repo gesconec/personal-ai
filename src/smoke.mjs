@@ -22,6 +22,11 @@ try {
       .replaceAll(";", ";\n"),
   );
   await db.exec(readFileSync("migrations/0005.sql", "utf8"));
+  await db.exec(
+    readFileSync("migrations/0006.sql", "utf8")
+      .replaceAll("\n", " ")
+      .replaceAll(";", ";\n"),
+  );
   const call = async (path, payload) => {
     const r = await worker.fetch(
       new Request("http://localhost/v1/" + path, {
@@ -169,6 +174,47 @@ try {
     (await db.prepare("SELECT COUNT(*) AS n FROM card_images").first()).n,
     0,
   );
+  const planned = await call("life/talk", {
+    key: crypto.randomUUID(),
+    thread: crypto.randomUUID(),
+    query: "Напомни завтра в 18:00 забрать тестовый заказ",
+    zone: "Asia/Tbilisi",
+  });
+  assert.match(
+    (await call("life/versions", { id: planned.id }))[0].body,
+    /Напомню/,
+  );
+  const home = await call("life/list", { section: "home" });
+  assert.equal(home.notifications[0].kind, "reminder");
+  assert.match(home.notifications[0].title, /тестовый заказ/);
+  await db
+    .prepare(
+      "UPDATE messages SET meta=json_set(meta,'$.reminderDue',?) WHERE id=?",
+    )
+    .bind(Date.now() - 1000, home.notifications[0].id)
+    .run();
+  const network = globalThis.fetch;
+  let delivered = 0;
+  try {
+    globalThis.fetch = async (_url, request) => {
+      const message = JSON.parse(request.body);
+      assert.equal(message.chat_id, "4242");
+      assert.match(message.text, /тестовый заказ/);
+      delivered++;
+      return Response.json({ ok: true });
+    };
+    const telegramEnv = {
+      ...env,
+      TELEGRAM_OWNER_ID: "4242",
+      TELEGRAM_BOT_TOKEN: "local-testing-only",
+    };
+    await worker.scheduled({ cron: "*/5 * * * *" }, telegramEnv);
+    await worker.scheduled({ cron: "*/5 * * * *" }, telegramEnv);
+  } finally {
+    globalThis.fetch = network;
+  }
+  assert.equal(delivered, 1);
+  assert.equal((await call("life/notifications", {}))[0].status, "sent");
   console.log("Local Worker D1 smoke passed");
 } finally {
   await mf.dispose();

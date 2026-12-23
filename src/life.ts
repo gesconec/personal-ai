@@ -1,6 +1,14 @@
 import { z } from "zod";
 import { photoDigest } from "./card.js";
 import {
+  interpretReminder,
+  isReminderKind,
+  reminderRequest,
+  remindersForHome,
+  reminderTimestamp,
+  zoneSchema,
+} from "./reminders.js";
+import {
   asksFinance,
   filters,
   financialContext,
@@ -29,6 +37,7 @@ const kinds = z.enum([
   "document",
   "goal",
   "inbox",
+  "reminder",
 ]);
 const view = z.enum([...kinds.options, "home", "chat", "history", "timeline"]);
 const settings = z.strictObject({
@@ -66,6 +75,8 @@ const item = z.strictObject({
   image: z.string().max(1400000).nullable().optional(),
   date: z.iso.date().optional(),
   time: z.iso.time().optional(),
+  notify: z.boolean().optional(),
+  zone: zoneSchema.optional(),
   done: z.boolean().optional(),
   pinned: z.boolean().optional(),
   archived: z.boolean().optional(),
@@ -113,11 +124,12 @@ export interface Dialogue {
   }): Promise<{ answer: string; ids: string[] }>;
 }
 async function talk(m: Memory, input: unknown, respond?: Dialogue) {
-  const { thread, key, query } = z
+  const { thread, key, query, zone } = z
     .strictObject({
       thread: uuid,
       key: uuid,
       query: z.string().trim().min(1).max(1000),
+      zone: zoneSchema.optional(),
     })
     .parse(input);
   if (secret(query)) throw new Failure(422);
@@ -133,11 +145,13 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     ext + ".reply",
   );
   if (done) return done;
-  const prefs = parseSettings(await currentSettings(m)) ?? {
+  const savedPrefs = parseSettings(await currentSettings(m));
+  const prefs = savedPrefs ?? {
     name: "Лира",
     style: "Отвечай кратко и дружелюбно.",
     language: "Русский",
   };
+  const createReminder = reminderRequest(query);
   const financeQuestion = asksFinance(query);
   const history = financeQuestion
     ? []
@@ -151,10 +165,77 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       query,
     );
   const user = await m.save(
-    { key: ext, body: query, private: question || financeQuestion },
+    {
+      key: ext,
+      body: query,
+      private: question || financeQuestion || createReminder,
+    },
     null,
     JSON.stringify({ thread, kind: "user" }),
   );
+  if (createReminder) {
+    const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
+    let [existing] = await m.rows(
+      "SELECT id,body,meta,active FROM messages WHERE external_id=?",
+      "item." + key,
+    );
+    let message =
+      "Укажите дату и время в просьбе. Например, «Напомни завтра в 18:00 забрать заказ».";
+    if (!existing) {
+      const draft = await interpretReminder(
+        query,
+        m.now(),
+        timeZone,
+        m.ai.planReminder,
+      );
+      if (draft?.date) {
+        try {
+          const saved = (await life(m, "save", {
+            key,
+            kind: draft.kind,
+            body: draft.title,
+            date: draft.date,
+            time: draft.time ?? "09:00",
+            notify: true,
+            zone: timeZone,
+            private: true,
+          })) as { id: string };
+          [existing] = await m.rows(
+            "SELECT id,body,meta,active FROM messages WHERE id=?",
+            saved.id,
+          );
+        } catch (error) {
+          if (!(error instanceof Failure) || ![409, 422].includes(error.code))
+            throw error;
+          if (error.code === 409)
+            [existing] = await m.rows(
+              "SELECT id,body,meta,active FROM messages WHERE external_id=?",
+              "item." + key,
+            );
+          else
+            message =
+              "Это время уже прошло или недоступно в выбранном часовом поясе. Укажите другое время.";
+        }
+      }
+    }
+    if (existing?.active) {
+      const { meta } = format(existing);
+      const type = {
+        task: "Задачи",
+        event: "Календарь",
+        reminder: "Напоминания",
+      }[meta.kind as "task" | "event" | "reminder"];
+      message = `Добавлено в раздел «${type}». ${existing.body}\nНапомню ${meta.date.split("-").reverse().join(".")} в ${meta.time} (${meta.reminderZone}).`;
+    } else if (existing) {
+      message =
+        "Это напоминание уже было создано. Его актуальную версию можно найти в соответствующем разделе.";
+    }
+    return m.save(
+      { key: ext + ".reply", body: message, private: true },
+      null,
+      JSON.stringify({ thread, kind: "assistant", parent: user.id, refs: [] }),
+    );
+  }
   const identity =
     /^(?:როგორ გქვია|რა გქვია|ვინ ხარ|как тебя зовут|кто ты|какое у тебя имя|тво[её] имя|what(?:'s| is) your name|who are you)[?!. ]*$/iu.test(
       query,
@@ -376,6 +457,9 @@ export async function life(
       z.strictObject({}).parse(data);
       return garage(m);
     }
+    case "notifications":
+      z.strictObject({}).parse(data);
+      return remindersForHome(m);
     case "list": {
       const {
         before,
@@ -423,6 +507,9 @@ export async function life(
       return {
         items: rows.slice(0, 80).map(format),
         ...(section === "car" || section === "home" ? await garage(m) : {}),
+        ...(section === "home" || section === "reminder"
+          ? { notifications: await remindersForHome(m) }
+          : {}),
         next: rows.length > 80 ? rows[79].cursor : null,
         settings: parseSettings(saved),
         version: saved?.id ?? null,
@@ -473,8 +560,14 @@ export async function life(
         private: hidden,
         share,
         image,
+        zone,
         ...meta
       } = item.parse(data);
+      if (meta.notify && !isReminderKind(meta.kind)) throw new Failure(400);
+      const notify =
+        isReminderKind(meta.kind) &&
+        (meta.kind === "reminder" || meta.notify === true);
+      if (notify && !meta.date) throw new Failure(400);
       if (image !== undefined && meta.kind !== "card") throw new Failure(400);
       if (meta.priority && meta.kind !== "task") throw new Failure(400);
       if (meta.category && meta.kind === "finance") throw new Failure(400);
@@ -533,11 +626,13 @@ export async function life(
         throw new Failure(400);
       if (meta.kind === "event" && !meta.date) throw new Failure(400);
       let stored = JSON.stringify(meta);
+      let previous: ReturnType<typeof format>["meta"] | undefined;
       if (revision) {
         const [old] = await m.rows(
           "SELECT meta FROM messages WHERE " + project + " AND id=?",
           revision,
         );
+        if (old) previous = format(old).meta;
         if (meta.kind === "card" && image === undefined && old)
           photo = format(old).meta.photo;
         if (old && format(old).meta.kind === "car" && meta.kind === "car") {
@@ -567,6 +662,35 @@ export async function life(
           throw new Failure(409);
       }
       if (photo) stored = JSON.stringify({ ...meta, photo });
+      if (notify) {
+        const time = meta.time?.slice(0, 5) || "09:00";
+        const same =
+          previous?.reminderKey &&
+          previous.date === meta.date &&
+          previous.time === time &&
+          previous.kind === meta.kind;
+        const timeZone = same
+          ? String(previous?.reminderZone)
+          : (parseSettings(await currentSettings(m))?.zone ?? zone ?? "UTC");
+        const due = same
+          ? Number(previous?.reminderDue)
+          : reminderTimestamp(meta.date!, time, timeZone);
+        if (!same && due <= m.now()) {
+          const [duplicate] = await m.rows(
+            "SELECT id FROM messages WHERE external_id=?",
+            "item." + key,
+          );
+          if (!duplicate) throw new Failure(422);
+        }
+        stored = JSON.stringify({
+          ...meta,
+          time,
+          notify: true,
+          reminderDue: due,
+          reminderZone: timeZone,
+          reminderKey: same ? previous?.reminderKey : key,
+        });
+      }
       return m.save(
         {
           key: "item." + key,

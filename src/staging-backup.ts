@@ -17,6 +17,7 @@ const record = base.extend({
   kind: z.literal(0),
   meta: z.string(),
   image: z.string().nullable(),
+  reminderSent: z.literal(1).nullable(),
   body: z.string(),
   created: z.iso.datetime(),
   private: z.union([z.literal(0), z.literal(1)]),
@@ -31,9 +32,9 @@ const envelope = z.tuple([
   }),
 ]);
 const snapshotSql = `
-  SELECT 0 AS kind, owner_id,id,external_id,body,created,private,revision,active,meta,image,m.rowid AS sequence FROM messages m LEFT JOIN card_images USING(id)
+  SELECT 0 AS kind, owner_id,id,external_id,body,created,private,revision,active,meta,image,CASE WHEN d.status='sent' THEN 1 END AS reminderSent,m.rowid AS sequence FROM messages m LEFT JOIN card_images USING(id) LEFT JOIN reminder_delivery d ON d.schedule=json_extract(m.meta,'$.reminderKey')
   UNION ALL
-  SELECT 1 AS kind, owner_id,id,external_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,rowid FROM tombstones
+  SELECT 1 AS kind, owner_id,id,external_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,rowid FROM tombstones
   ORDER BY kind,sequence LIMIT 20001
 `;
 const [command, path, destination] = process.argv.slice(2);
@@ -105,7 +106,7 @@ async function run() {
     await restore(target, archive, key, ledger, local);
     const memory = new Memory(target, local);
     const recovered = await memory.rows(
-      "SELECT m.*,i.image FROM messages m LEFT JOIN card_images i USING(id) ORDER BY id",
+      "SELECT m.*,i.image,CASE WHEN d.status='sent' THEN 1 END AS reminderSent FROM messages m LEFT JOIN card_images i USING(id) LEFT JOIN reminder_delivery d ON d.schedule=json_extract(m.meta,'$.reminderKey') ORDER BY id",
     );
     const removed = await memory.rows("SELECT * FROM tombstones ORDER BY id");
     const order = (a: { id?: unknown }, b: { id?: unknown }) =>

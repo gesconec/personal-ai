@@ -176,6 +176,7 @@ export const candidates = z.strictObject({
     .max(12),
 });
 export interface Provider {
+  planReminder?: import("./reminders.js").ReminderPlanner;
   respond?: import("./life.js").Dialogue;
   nearest?: (m: Memory, query: number[]) => Promise<Map<string, number>>;
   profile?: string;

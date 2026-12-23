@@ -10,7 +10,7 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 export async function backup(db: Local, key: Buffer) {
   const [messages, tombstones] = await db.batch([
     [
-      "SELECT m.*,i.image FROM messages m LEFT JOIN card_images i USING(id) ORDER BY m.rowid",
+      "SELECT m.*,i.image,CASE WHEN d.status='sent' THEN 1 END AS reminderSent FROM messages m LEFT JOIN card_images i USING(id) LEFT JOIN reminder_delivery d ON d.schedule=json_extract(m.meta,'$.reminderKey') ORDER BY m.rowid",
     ],
     ["SELECT * FROM tombstones"],
   ]);
@@ -52,10 +52,12 @@ export async function restore(
     ).length
   )
     throw Error("not empty");
-  const [current, inactive] = await latest.batch([
+  const [current, inactive, delivered] = await latest.batch([
     ["SELECT * FROM tombstones"],
     ["SELECT id FROM messages WHERE active=0"],
+    ["SELECT schedule FROM reminder_delivery WHERE status='sent'"],
   ]);
+  const sentSchedules = new Set(delivered.map((row) => row.schedule));
   const superseded = new Set(inactive.map((r) => r.id));
   for (const r of [...current, ...tombstones])
     await m.rows(
@@ -88,6 +90,15 @@ export async function restore(
         "INSERT INTO card_images(id,image) SELECT id,? FROM messages WHERE id=? AND active=1 AND private=1 AND json_extract(meta,'$.kind')='card'",
         r.image,
         r.id,
+      );
+    const schedule = JSON.parse(String(r.meta ?? "{}")).reminderKey;
+    if (
+      typeof schedule === "string" &&
+      (r.reminderSent || sentSchedules.has(schedule))
+    )
+      await m.rows(
+        "INSERT OR IGNORE INTO reminder_delivery VALUES(?,'sent',1,0,NULL)",
+        schedule,
       );
   }
   for (const r of await m.rows(
@@ -132,6 +143,7 @@ export function decodeBackup(bytes: Buffer, key: Buffer) {
     messages: tables[0].map((row): Row => ({
       meta: "{}",
       image: null,
+      reminderSent: null,
       ...row,
     })),
     tombstones: tables[1],
