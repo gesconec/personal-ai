@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID as id } from "node:crypto";
 import { Local } from "./local.js";
 import { Memory, DailyLimit } from "./memory.js";
-import { handle, ReminderScheduler } from "./worker.js";
+import { handle, ReminderScheduler, deepseek, searchWeb } from "./worker.js";
 import { backup, restore } from "./backup.js";
 import { telegram } from "./telegram.js";
 import { type Dialogue } from "./life.js";
@@ -764,6 +764,130 @@ test("Telegram transcribes owner voice messages and echoes the recognized text",
     "SELECT body FROM messages WHERE json_extract(meta,'$.kind')='user'",
   );
   assert.equal(userMsg.body, "Какая столица Франции?");
+});
+
+test("searchWeb returns Tavily results and degrades gracefully without a key", async () => {
+  const network = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (url: unknown, init?: { body?: unknown }) => {
+      assert.ok(String(url).includes("api.tavily.com/search"));
+      assert.equal(JSON.parse(String(init?.body)).query, "курс лари");
+      return Response.json({
+        results: [
+          {
+            title: "Курс",
+            url: "https://example.com/rate",
+            content: "1 USD = 2.7 GEL",
+          },
+        ],
+      });
+    }) as typeof globalThis.fetch;
+    const results = await searchWeb(
+      { TAVILY_API_KEY: "test-key" },
+      "курс лари",
+    );
+    assert.equal(results.length, 1);
+    assert.equal(results[0].url, "https://example.com/rate");
+    assert.deepEqual(await searchWeb({}, "anything"), []);
+  } finally {
+    globalThis.fetch = network;
+  }
+});
+
+test("respond searches the web for external questions and cites sources", async () => {
+  const provider = deepseek({
+    DEEPSEEK_API_KEY: "test-key",
+    DEEPSEEK_MODEL: "test-model",
+    TAVILY_API_KEY: "test-tavily",
+  });
+  const network = globalThis.fetch;
+  let tavilyCalls = 0,
+    deepseekCalls = 0;
+  try {
+    globalThis.fetch = (async (url: unknown, init?: { body?: unknown }) => {
+      if (String(url).includes("api.tavily.com")) {
+        tavilyCalls++;
+        return Response.json({
+          results: [
+            {
+              title: "Курс валют",
+              url: "https://example.com/rate",
+              content: "1 USD = 2.7 GEL",
+            },
+          ],
+        });
+      }
+      deepseekCalls++;
+      const body = JSON.parse(String(init?.body));
+      const data = JSON.parse(body.messages[1].content);
+      const content = data.web
+        ? JSON.stringify({
+            answer: "Курс: 1 USD = 2.7 GEL (https://example.com/rate).",
+            ids: [],
+          })
+        : JSON.stringify({
+            search: "курс лари к доллару",
+            answer: "",
+            ids: [],
+          });
+      return Response.json({ choices: [{ message: { content } }] });
+    }) as typeof globalThis.fetch;
+    const result = await provider.respond!({
+      query: "Какой сейчас курс лари?",
+      preferences: { name: "Лира", style: "", language: "Русский" },
+      history: [],
+      evidence: [],
+      personal: false,
+    });
+    assert.equal(tavilyCalls, 1);
+    assert.equal(deepseekCalls, 2);
+    assert.match(result.answer, /2\.7 GEL/);
+    assert.match(result.answer, /example\.com\/rate/);
+    assert.deepEqual(result.ids, []);
+  } finally {
+    globalThis.fetch = network;
+  }
+});
+
+test("respond answers record questions without a web search", async () => {
+  const provider = deepseek({
+    DEEPSEEK_API_KEY: "k",
+    DEEPSEEK_MODEL: "m",
+    TAVILY_API_KEY: "t",
+  });
+  const network = globalThis.fetch;
+  let tavilyCalls = 0;
+  try {
+    globalThis.fetch = (async (url: unknown) => {
+      if (String(url).includes("api.tavily.com")) {
+        tavilyCalls++;
+        return Response.json({ results: [] });
+      }
+      return Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                answer: "У вас 20 лари на BOG.",
+                ids: [],
+              }),
+            },
+          },
+        ],
+      });
+    }) as typeof globalThis.fetch;
+    const result = await provider.respond!({
+      query: "Сколько у меня на BOG?",
+      preferences: { name: "Лира", style: "", language: "Русский" },
+      history: [],
+      evidence: [],
+      personal: true,
+    });
+    assert.equal(tavilyCalls, 0);
+    assert.match(result.answer, /20 лари/);
+  } finally {
+    globalThis.fetch = network;
+  }
 });
 
 function client(m: Memory) {
