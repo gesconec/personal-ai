@@ -18,6 +18,10 @@ const types = {
   "/index.html": "text/html",
   "/app.js": "text/javascript",
   "/finance.js": "text/javascript",
+  "/library.js": "text/javascript",
+  "/photo.js": "text/javascript",
+  "/pickers.js": "text/javascript",
+  "/library.css": "text/css",
   "/style.css": "text/css",
   "/mark.svg": "image/svg+xml",
   "/icons.svg": "image/svg+xml",
@@ -62,7 +66,10 @@ const headers = Object.fromEntries(
     .trim()
     .split(/\r?\n/)
     .slice(1)
-    .map((line) => line.trim().split(": ")),
+    .map((line) => {
+      const at = line.indexOf(": ");
+      return [line.slice(0, at).trim(), line.slice(at + 2).trim()];
+    }),
 );
 const edge = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 const browser = await chromium.launch({
@@ -150,14 +157,14 @@ try {
   await one("#edit [name=body]").fill("Лира S");
   await one("[name=year]").fill("2017");
   await one("[name=mileage]").fill("121700");
-  await click("#edit button");
+  await click("#edit .primary");
   await visible(".vehicle");
   await click('[data-act^="cost:"]');
   await one("[name=amount]").fill("180,15");
   await one("#edit [name=folder]").selectOption("Замена масла");
-  await one("#edit [name=wallet]").fill("Карта");
+  await one("#edit [name=wallet]").selectOption("Карта");
   await one("#edit [name=mileage]").fill("125000");
-  await click("#edit button");
+  await click("#edit .primary");
   await visible('.vehicle:has-text("180,15")');
   assert.match(await one(".reading").innerText(), /125\s000/);
   await snapshot("garage");
@@ -173,7 +180,7 @@ try {
   await one("#edit [name=direction]").selectOption("in");
   await one("#edit [name=amount]").fill("1000.20");
   await one("#edit [name=body]").fill("Вознаграждение");
-  await click("#edit button");
+  await click("#edit .primary");
   await visible('.balance h2:has-text("820,05")');
   await click(".filters summary");
   await one("#ledger [name=wallet]").selectOption("Карта");
@@ -265,7 +272,7 @@ try {
   await act("new:note");
   await one("[name=body]").fill("Проверка Ёж-372 <b>текст</b>");
   await one("[name=private]").check();
-  await click("#edit button");
+  await click("#edit .primary");
   await visible(".record");
   await act("search");
   await one("#find input").fill("еж-372");
@@ -274,9 +281,175 @@ try {
   assert.match(await one(".paper").innerText(), /<b>текст<\/b>/);
   await click('[data-act^="edit:"]');
   await one("[name=body]").fill("Ёж-372 исправлено");
-  await click("#edit button");
+  await click("#edit .primary");
   await visible('.record:has-text("исправлено")');
   assert.equal((await m.search({ query: "Ёж-372" })).sources.length, 0);
+  const addChoice = async (name, text) => {
+    await act("addChoice:" + name);
+    await one(".choice-form input").fill(text);
+    await act("acceptChoice");
+    await page.waitForSelector(".choice-form", { state: "detached" });
+    assert.equal(await one("#edit [name=" + name + "]").inputValue(), text);
+  };
+  await act("page:note");
+  await act("new:note");
+  await one("#edit textarea").fill(
+    "Планы на выходные\n- [ ] Забрать заказ\n- [ ] Выбрать маршрут",
+  );
+  await addChoice("folder", "Путешествия");
+  await one("#edit select[name=category]").selectOption({
+    label: "＋ Создать…",
+  });
+  await one(".choice-form input").fill("Маршруты");
+  await act("acceptChoice");
+  await page.waitForSelector(".choice-form", { state: "detached" });
+  await one("#edit [name=pinned]").check();
+  await one("#edit [name=private]").check();
+  await click("#edit .primary");
+  await visible(".note-tile.pinned");
+  await click(".note-tile.pinned .note-open");
+  await click(".note-check");
+  await visible(".note-check.checked");
+  await act("close");
+  await visible('.note-meta:has-text("1 из 2")');
+  await act("new:note");
+  await one("#edit textarea").fill(
+    "Открытие кофейни\nОбсудить выбор поставщиков и составить осеннее меню",
+  );
+  await one("#edit [name=folder]").selectOption("Работа");
+  await one("#edit [name=category]").selectOption("Идеи");
+  await click("#edit .primary");
+  await visible('.note-open:has-text("кофейни")');
+  await act("new:note");
+  await one("#edit [name=folder]").selectOption("Путешествия");
+  await one("#edit [name=category]").selectOption("Маршруты");
+  await one("#edit textarea").fill(
+    "Тбилиси · прогулка у реки\nПройти через парк Рике к мосту Мира и заглянуть на рынок.",
+  );
+  await page.setViewportSize({ width: 375, height: 812 });
+  await snapshot("new-note");
+  await click("#edit .primary");
+  await visible('.note-open:has-text("Тбилиси")');
+  await one('[data-scope="folder"]').selectOption("Путешествия");
+  assert.equal(await page.locator(".note-tile").count(), 2);
+  await one("#lib-query").fill("пройти");
+  assert.equal(await page.locator(".note-tile").count(), 1);
+  await act("resetScope");
+  await act("layout");
+  await visible(".tiles.rows");
+  await act("layout");
+  await page.waitForSelector("#toast", { state: "hidden" });
+  await snapshot("notes-mobile");
+  await page.setViewportSize({ width: 1340, height: 900 });
+  await snapshot("notes-wide");
+  await act("page:other");
+  await act("page:card");
+  await act("new:card");
+  await one("#edit textarea").fill("Городской клуб");
+  await one("#edit [name=category]").selectOption("Спорт");
+  await one("#edit input[type=file]").setInputFiles("web/icon-512.png");
+  await visible(".preview img");
+  await page.setViewportSize({ width: 375, height: 812 });
+  await snapshot("pass-form");
+  await click("#edit .primary");
+  await visible(".pass-face");
+  await click(".pass-face");
+  await visible(".pass-photo img");
+  assert.equal(
+    await one(".pass-photo img").evaluate((e) => e.naturalWidth),
+    512,
+  );
+  await click(".pass-photo");
+  await visible(".lightbox img");
+  await click(".lightbox img");
+  await visible(".zoom");
+  await click(".lightbox button");
+  await click('#modal [data-act^="edit:"]');
+  await visible(".preview img");
+  await one("#edit textarea").fill("Клуб выходного дня");
+  await click("#edit .primary");
+  await visible('.pass-face:has-text("Клуб выходного дня")');
+  await click(".pass-face");
+  await visible(".pass-photo img");
+  await act("close");
+  await act("new:card");
+  await one("#edit textarea").fill("Фермерский рынок");
+  await one("#edit [name=category]").selectOption("Магазины");
+  const jpeg = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1800;
+    canvas.height = 900;
+    const context = canvas.getContext("2d");
+    for (let i = 0; i < 9000; i++) {
+      context.fillStyle = "hsl(" + (i % 360) + " 60% 50%)";
+      context.fillRect((i * 97) % 1800, (i * 139) % 900, 12, 12);
+    }
+    return canvas.toDataURL("image/jpeg", 0.91).split(",")[1];
+  });
+  assert.ok(jpeg.length > 65536);
+  await one("#edit input[type=file]").setInputFiles({
+    name: "sample.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from(jpeg, "base64"),
+  });
+  await visible(".preview img");
+  await click("#edit .primary");
+  await visible('.pass-face:has-text("рынок")');
+  await page.waitForSelector("#toast", { state: "hidden" });
+  await snapshot("passes");
+  await click('.pass-face:has-text("рынок")');
+  await visible(".pass-photo img");
+  await click('#modal [data-act^="edit:"]');
+  await visible(".preview img");
+  await click(".preview button");
+  await click("#edit .primary");
+  await visible('.pass-face:has-text("Открыть")');
+  await page.setViewportSize({ width: 1340, height: 900 });
+  await act("page:task");
+  await act("new:task");
+  await one("#edit textarea").fill("Заехать в мастерскую");
+  await act("day:0");
+  await one("#edit [name=priority]").selectOption("high");
+  await addChoice("category", "Автомобиль");
+  await click("#edit .primary");
+  await visible(".agenda-row .now");
+  await act("scope:today");
+  await click(".tick");
+  await visible(".empty-results");
+  await act("scope:done");
+  await visible(".agenda-row.done");
+  await act("page:other");
+  await act("page:finance");
+  await act("new:finance");
+  await one("#edit [name=amount]").fill("12,35");
+  await addChoice("folder", "Книги");
+  await addChoice("wallet", "Копилка");
+  await addChoice("currency", "CAD");
+  await click("#edit .primary");
+  await visible('.portion:has-text("Книги")');
+  await act("page:event");
+  await act("scope:month");
+  await click(".day.today");
+  await click(".day-actions .chip");
+  await one("#edit textarea").fill("Прогулка в парке");
+  await one("#edit select[name=category]").selectOption("Встречи");
+  await one("#edit [name=time]").fill("17:00");
+  await click("#edit .primary");
+  await visible(".day.selected i");
+  await visible(".agenda-row");
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.waitForSelector("#toast", { state: "hidden" });
+  await snapshot("month");
+  await page.setViewportSize({ width: 1340, height: 900 });
+  for (const kind of ["person", "document", "goal", "memory", "inbox"]) {
+    await act("quick");
+    await act("new:" + kind);
+    await visible('#edit select[name="folder"]');
+    await visible('#edit select[name="category"]');
+    await act("close");
+  }
+  await act("page:home");
+  await visible(".hero");
   await act("page:settings");
   await one("[name=theme]").selectOption("dark");
   await one("[name=name]").fill("Искра");
@@ -292,6 +465,9 @@ try {
   await act("page:other");
   await act("page:task");
   await visible('.heading:has-text("Задачи")');
+  await act("page:note");
+  await visible(".note-tile");
+  await snapshot("notes-dark");
   await act("page:chat");
   await visible('.heading:has-text("Искра")');
   await one("#talk textarea").fill("Где маяк?");
@@ -369,7 +545,7 @@ try {
   await visible("#login");
   assert.deepEqual(errors, []);
   console.log(
-    "Edge web flow passed: categories, charts, accounts, transfers, payments, service reminders, login, notes, owner search, privacy, settings, chat, history, logout, desktop and mobile",
+    "Edge web flow passed: card photos, folders, categories, note checklists, tasks, calendar, charts, accounts, transfers, payments, service reminders, login, search, privacy, settings, chat, history, logout, desktop and mobile",
   );
 } finally {
   await browser.close();

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { photoDigest } from "./card.js";
 import { filters, garage, ledger, saveBook } from "./ledger.js";
 import {
   Memory,
@@ -53,6 +54,9 @@ const item = z.strictObject({
   share: z.boolean().optional(),
   kind: kinds,
   folder: z.string().max(80).optional(),
+  category: z.string().trim().min(1).max(80).optional(),
+  priority: z.enum(["high", "normal", "low"]).optional(),
+  image: z.string().max(1400000).nullable().optional(),
   date: z.iso.date().optional(),
   time: z.iso.time().optional(),
   done: z.boolean().optional(),
@@ -77,7 +81,7 @@ const item = z.strictObject({
   progress: z.number().int().min(0).max(100).optional(),
 });
 const project =
-  "owner_id='local' AND external_id NOT LIKE 'smoke-e5-%' AND coalesce(json_extract(meta,'$.kind'),'')<>'book'";
+  "owner_id='local' AND external_id NOT LIKE 'smoke-e5-%' AND coalesce(json_extract(meta,'$.kind'),'') NOT IN ('book','choice')";
 const fields = "id,body,created,private,revision,active,meta";
 const format = (r: Row) => ({
   ...r,
@@ -235,6 +239,42 @@ export async function life(
   respond?: Dialogue,
 ) {
   switch (path) {
+    case "photo": {
+      const { id } = z.strictObject({ id: uuid }).parse(data);
+      const [photo] = await m.rows(
+        "SELECT image FROM card_images JOIN messages USING(id) WHERE owner_id='local' AND active=1 AND private=1 AND json_extract(meta,'$.kind')='card' AND id=?",
+        id,
+      );
+      if (!photo) throw new Failure(404);
+      return photo;
+    }
+    case "choice": {
+      const { section, field, name, key } = z
+        .strictObject({
+          section: kinds,
+          field: z.enum(["folder", "category"]),
+          name: z.string().trim().min(1).max(80),
+          key: uuid,
+        })
+        .parse(data);
+      if (section === "finance") throw new Failure(400);
+      return m.save(
+        { key: "choice." + key, body: name, private: true },
+        null,
+        JSON.stringify({ kind: "choice", section, field }),
+      );
+    }
+    case "choices": {
+      z.strictObject({}).parse(data);
+      return m.rows(`WITH entries AS (
+        SELECT coalesce(json_extract(meta,'$.kind'),'memory') AS k,meta,body FROM messages
+        WHERE owner_id='local' AND active=1 AND external_id NOT LIKE 'smoke-e5-%'
+      ), labels AS (
+        SELECT CASE WHEN k='user' THEN 'memory' ELSE k END AS section,'folder' AS field,json_extract(meta,'$.folder') AS name FROM entries
+        UNION SELECT k,'category',json_extract(meta,'$.category') FROM entries
+        UNION SELECT json_extract(meta,'$.section'),json_extract(meta,'$.field'),body FROM entries WHERE k='choice'
+      ) SELECT section,field,name FROM labels WHERE name IS NOT NULL AND trim(name)<>'' AND section<>'finance' ORDER BY name`);
+    }
     case "find": {
       const { query, before } = z
         .strictObject({
@@ -260,9 +300,12 @@ export async function life(
           .slice(0, 80)
           .filter((row) =>
             fold(
-              [row.body, format(row).meta.folder, format(row).meta.date].join(
-                " ",
-              ),
+              [
+                row.body,
+                format(row).meta.folder,
+                format(row).meta.category,
+                format(row).meta.date,
+              ].join(" "),
             ).includes(q),
           )
           .map(format),
@@ -371,8 +414,13 @@ export async function life(
         revision,
         private: hidden,
         share,
+        image,
         ...meta
       } = item.parse(data);
+      if (image !== undefined && meta.kind !== "card") throw new Failure(400);
+      if (meta.priority && meta.kind !== "task") throw new Failure(400);
+      if (meta.category && meta.kind === "finance") throw new Failure(400);
+      let photo = image ? await photoDigest(image) : undefined;
       if (
         meta.kind === "finance" &&
         (meta.minor == null || (!meta.minor && !meta.service) || !meta.currency)
@@ -432,6 +480,8 @@ export async function life(
           "SELECT meta FROM messages WHERE " + project + " AND id=?",
           revision,
         );
+        if (meta.kind === "card" && image === undefined && old)
+          photo = format(old).meta.photo;
         if (old && format(old).meta.kind === "car" && meta.kind === "car") {
           stored = JSON.stringify({
             ...meta,
@@ -441,7 +491,7 @@ export async function life(
           old &&
           format(old).meta.kind !== meta.kind &&
           [format(old).meta.kind, meta.kind].some(
-            (k) => k === "car" || k === "finance",
+            (k) => k === "car" || k === "finance" || k === "card",
           )
         ) {
           throw new Failure(409);
@@ -458,11 +508,13 @@ export async function life(
         } else if (!old || !kinds.safeParse(format(old).meta.kind).success)
           throw new Failure(409);
       }
+      if (photo) stored = JSON.stringify({ ...meta, photo });
       return m.save(
-        { key: "item." + key, body, private: hidden },
+        { key: "item." + key, body, private: hidden || meta.kind === "card" },
         revision ?? null,
         stored,
         share,
+        meta.kind === "card" ? { image } : undefined,
       );
     }
     case "versions": {

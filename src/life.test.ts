@@ -37,6 +37,127 @@ function client(m: Memory) {
   };
   return { request, post };
 }
+const sampleImage =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
+test("private loyalty images survive edits and backup, never join text or stale versions", async () => {
+  const db = new Local(),
+    m = new Memory(db),
+    { post, request } = client(m);
+  const card = {
+    kind: "card",
+    body: "Клуб Брусника",
+    key: id(),
+    private: false,
+    folder: "Личные",
+    category: "Магазины",
+  };
+  const payload = { ...card, image: sampleImage };
+  for (const invalid of [
+    { kind: "note" },
+    { image: "data:image/svg+xml;base64,PHN2Zy8+" },
+    { image: sampleImage.slice(0, -4) },
+    { image: "data:image/png;base64,bm90IGFuIGltYWdl" },
+  ]) {
+    assert.equal(
+      (await request("life/save", { ...payload, ...invalid }, "owner")).status,
+      400,
+    );
+  }
+  const first = await post("life/save", payload);
+  assert.equal(first.private, 1);
+  assert.equal((await post("life/save", payload)).id, first.id);
+  const open = { id: first.id };
+  assert.equal((await request("life/photo", open)).status, 401);
+  assert.equal((await post("life/photo", open)).image, sampleImage);
+  assert.equal((await m.rows("SELECT id FROM jobs")).length, 0);
+  for (const data of [
+    await post("life/list"),
+    await post("life/find", { query: "Брусника" }),
+    await post("life/versions", open),
+  ]) {
+    assert.ok(!JSON.stringify(data).includes("base64"));
+  }
+  const edited = await post("life/save", {
+    ...card,
+    key: id(),
+    body: "Брусника",
+    revision: first.id,
+  });
+  assert.equal((await request("life/photo", open, "owner")).status, 404);
+  assert.equal(
+    (
+      await request(
+        "life/save",
+        { ...card, key: id(), revision: first.id, image: null },
+        "owner",
+      )
+    ).status,
+    409,
+  );
+  assert.equal(
+    (await post("life/photo", { id: edited.id })).image,
+    sampleImage,
+  );
+  const restored = new Local(),
+    key = randomBytes(32);
+  const archive = await backup(db, key);
+  await restore(restored, archive, key, db);
+  assert.equal(
+    (await client(new Memory(restored)).post("life/photo", { id: edited.id }))
+      .image,
+    sampleImage,
+  );
+  await post("life/save", {
+    ...card,
+    key: id(),
+    revision: edited.id,
+    image: null,
+  });
+  assert.equal((await m.rows("SELECT id FROM card_images")).length, 0);
+  const again = await post("life/save", { ...payload, key: id() });
+  await post("life/delete", { id: again.id });
+  assert.equal((await m.rows("SELECT id FROM card_images")).length, 0);
+});
+test("directory keeps old names and independent section choices out of feeds and AI", async () => {
+  const m = new Memory(new Local()),
+    { post } = client(m);
+  const first = await post("life/save", {
+    kind: "note",
+    key: id(),
+    private: true,
+    body: "Планы",
+    folder: "Ранее",
+  });
+  const choice = {
+    key: id(),
+    name: "Поездки",
+    field: "category",
+    section: "note",
+  };
+  await post("life/choice", choice);
+  await post("life/choice", choice);
+  await post("life/choice", { ...choice, key: id(), section: "task" });
+  assert.equal((await post("life/list")).items.length, 1);
+  assert.equal((await post("life/find", { query: "Поездки" })).items.length, 0);
+  assert.equal((await m.rows("SELECT id FROM jobs")).length, 0);
+  const all = await post("life/choices");
+  assert.equal(all.length, 3);
+  assert.ok(all.some((r: { name: string }) => r.name === "Ранее"));
+  const changed = await post("life/save", {
+    kind: "note",
+    key: id(),
+    private: true,
+    body: "Планы",
+    folder: "Ранее",
+    category: "Поездки",
+    revision: first.id,
+  });
+  assert.equal(
+    (await post("life/find", { query: "поездки" })).items[0].id,
+    changed.id,
+  );
+  assert.equal((await post("life/choices")).length, 3);
+});
 test("private category lists preserve reports after removal and isolate income drilldowns", async () => {
   const db = new Local(),
     { post, request } = client(new Memory(db));

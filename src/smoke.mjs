@@ -21,6 +21,7 @@ try {
       .replaceAll("\n", " ")
       .replaceAll(";", ";\n"),
   );
+  await db.exec(readFileSync("migrations/0005.sql", "utf8"));
   const call = async (path, payload) => {
     const r = await worker.fetch(
       new Request("http://localhost/v1/" + path, {
@@ -120,6 +121,39 @@ try {
   await call("life/delete", { id: expense.id });
   await call("life/delete", { id: car.id });
   assert.equal((await call("life/garage", {})).cars.length, 0);
+  const image =
+    "data:image/png;base64," +
+    readFileSync("web/icon-512.png").toString("base64");
+  const card = {
+    kind: "card",
+    body: "Клуб",
+    private: true,
+    folder: "Семья",
+    category: "Досуг",
+  };
+  const first = await call("life/save", {
+    ...card,
+    image,
+    key: crypto.randomUUID(),
+  });
+  const second = await call("life/save", {
+    ...card,
+    revision: first.id,
+    key: crypto.randomUUID(),
+  });
+  assert.equal((await call("life/photo", { id: second.id })).image, image);
+  await call("life/choice", {
+    section: "note",
+    field: "category",
+    name: "Планы",
+    key: crypto.randomUUID(),
+  });
+  assert.equal((await call("life/choices", {})).length, 3);
+  await call("life/delete", { id: second.id });
+  assert.equal(
+    (await db.prepare("SELECT COUNT(*) AS n FROM card_images").first()).n,
+    0,
+  );
   console.log("Local Worker D1 smoke passed");
 } finally {
   await mf.dispose();

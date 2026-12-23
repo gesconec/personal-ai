@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { photoChanges } from "./card.js";
 import { vocabulary, conceptOverlap } from "./vocabulary.js";
 import { asksForCompletedDelivery, completionWeight } from "./delivery.js";
 export type Row = Record<string, string | number | null>;
@@ -204,6 +205,7 @@ export class Memory {
     revision: string | null = null,
     meta = "{}",
     allowShare = false,
+    attachment?: { image?: string | null },
   ) {
     const { key, body, created, private: hidden } = message.parse(input);
     const id = crypto.randomUUID(),
@@ -268,6 +270,8 @@ export class Memory {
         ]);
       }
     }
+    if (attachment)
+      batch.splice(-1, 0, ...photoChanges(id, revision, attachment.image));
     const [row] = (await this.store.batch(batch)).at(-1)!;
     if (!row) throw new Failure(409);
     return row;

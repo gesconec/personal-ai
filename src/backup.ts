@@ -9,7 +9,9 @@ import { Memory, type Row, type Provider, words } from "./memory.js";
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 export async function backup(db: Local, key: Buffer) {
   const [messages, tombstones] = await db.batch([
-    ["SELECT * FROM messages ORDER BY rowid"],
+    [
+      "SELECT m.*,i.image FROM messages m LEFT JOIN card_images i USING(id) ORDER BY m.rowid",
+    ],
     ["SELECT * FROM tombstones"],
   ]);
   return encodeBackup(messages, tombstones, key);
@@ -81,6 +83,12 @@ export async function restore(
         r.id,
       ],
     ]);
+    if (r.image)
+      await m.rows(
+        "INSERT INTO card_images(id,image) SELECT id,? FROM messages WHERE id=? AND active=1 AND private=1 AND json_extract(meta,'$.kind')='card'",
+        r.image,
+        r.id,
+      );
   }
   for (const r of await m.rows(
     "SELECT id,body FROM messages WHERE private=0 AND active=1",
@@ -121,7 +129,11 @@ export function decodeBackup(bytes: Buffer, key: Buffer) {
     throw Error("bad manifest");
   return {
     manifest,
-    messages: tables[0].map((row): Row => ({ meta: "{}", ...row })),
+    messages: tables[0].map((row): Row => ({
+      meta: "{}",
+      image: null,
+      ...row,
+    })),
     tombstones: tables[1],
   };
 }

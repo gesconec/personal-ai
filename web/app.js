@@ -1,4 +1,7 @@
 import { financeCharts, badge } from "./finance.js";
+import { directoryUI } from "./pickers.js";
+import { makeLibrary } from "./library.js";
+import { bindPhoto, displayPhoto, photoControl } from "./photo.js";
 const $ = (sel) => document.querySelector(sel);
 const root = $("#root"),
   modal = $("#modal");
@@ -107,7 +110,7 @@ const sections = {
     "Карты",
     "credit-card",
     "Добавить карту",
-    "Только карты лояльности и скидок.",
+    "Сохраните карту лояльности и открывайте её код одним касанием.",
   ],
   timeline: ["Хронология", "clock-3"],
   other: ["Остальные", "grid-2x2"],
@@ -181,6 +184,7 @@ async function api(path, body = {}) {
     throw Error(
       {
         400: "Проверьте заполненные поля.",
+        413: "Файл слишком большой. Выберите изображение меньшего размера.",
         409: "Запись уже изменилась. Обновите страницу.",
         423: "В истории машины есть расходы или обслуживание. Можно отметить её как прежнюю.",
         422: "Похоже, текст содержит секрет. Уберите его из сообщения.",
@@ -189,6 +193,9 @@ async function api(path, body = {}) {
   return response.json();
 }
 function login() {
+  library.reset();
+  directory.clear();
+  $(".lightbox")?.remove();
   backStack.length = 0;
   accounts = {};
   selection = {};
@@ -211,7 +218,7 @@ function login() {
   $(".entry").insertAdjacentHTML("beforeend", installButton());
 }
 async function load(more = false, section = page) {
-  const data = await api("list", {
+  const data = await sectionData({
     section: keys.includes(section) ? section : undefined,
     filter: section === "finance" ? selection : undefined,
     thread: section === "chat" ? thread : undefined,
@@ -269,6 +276,9 @@ function describe(r) {
   const m = r.meta;
   return [
     m.folder !== title(r) && m.folder,
+    m.category,
+    m.priority === "high" && "Высокий приоритет",
+    m.archived && "В архиве",
     m.scheduled && "Плановый платёж",
     m.service && (m.minor ? "Обслуживание" : "Обслуживание без оплаты"),
     m.intervalMonths && "Каждые " + m.intervalMonths + " мес.",
@@ -340,7 +350,10 @@ function items(k) {
     data.sort(
       (a, b) =>
         Number(!!a.meta.done) - Number(!!b.meta.done) ||
-        (a.meta.date || "9999").localeCompare(b.meta.date || "9999"),
+        (a.meta.date || "9999").localeCompare(b.meta.date || "9999") ||
+        (a.meta.time || "24").localeCompare(b.meta.time || "24") ||
+        ["high", "normal", "low"].indexOf(a.meta.priority || "normal") -
+          ["high", "normal", "low"].indexOf(b.meta.priority || "normal"),
     );
   return data.sort((a, b) => Number(!!b.meta.pinned) - Number(!!a.meta.pinned));
 }
@@ -616,13 +629,57 @@ function wallets(index) {
     `<form id="wallet" class="stack">
  ${field("Название счёта", "name", current?.name, "text", 'required maxlength="64" placeholder="Наличные или карта" ' + (current ? "readonly" : ""))}
  <div class="two">${field("Начальный остаток", "opening", current ? (current.opening / 100).toFixed(2) : "0", "text", 'required maxlength="16" inputmode="decimal"')}
- ${field("Валюта", "currency", current?.currency || "GEL", "text", 'required pattern="[A-Za-z]{3}" maxlength="3" ' + (current ? "readonly" : ""))}</div>
+ ${current ? field("Валюта", "currency", current.currency, "text", "readonly") : currencyPicker("GEL")}</div>
  <button class="primary">${current ? "Сохранить остаток" : "Добавить счёт"}</button>
  ${current ? btn("wallets", "Новый счёт", "plus", "link") : ""}</form>
  <small>Начальный остаток учитывается до всех операций и не попадает в доходы.</small>
  ${accounts.balances.map((b, i) => '<div class="rowwrap"><span class="paper">' + esc(b.name) + "</span><b>" + esc(money(b.balance, b.currency)) + "</b>" + icon("wallets:" + i, "pencil", "Начальный остаток") + "</div>").join("")}`,
   );
   modal.scrollTop = 0;
+}
+function currencyPicker(current) {
+  return directory.picker(
+    "Валюта",
+    "currency",
+    [
+      "GEL",
+      "USD",
+      "EUR",
+      "RUB",
+      "GBP",
+      "TRY",
+      "AMD",
+      "AZN",
+      "KZT",
+      "UAH",
+      ...accounts.balances.map((b) => b.currency),
+    ],
+    current,
+    "",
+    "required",
+  );
+}
+async function saveFinance(form, name, value) {
+  if (name === "currency") return;
+  let changes;
+  if (name === "wallet") {
+    const openings = accounts.book.openings;
+    if (openings.length >= 80) throw Error("Уже добавлено 80 счетов.");
+    changes = {
+      openings: [
+        ...openings,
+        { name: value, currency: form.elements.currency.value, opening: 0 },
+      ],
+    };
+  } else {
+    const flow = form.elements.direction.value === "in" ? "in" : "out";
+    if (accounts.book[flow].length >= 100)
+      throw Error("Уже добавлено 100 категорий.");
+    changes = { [flow]: [value, ...accounts.book[flow]] };
+  }
+  await updateBook(changes);
+  if (!["finance", "home", "car"].includes(page))
+    Object.assign(accounts, await api("garage"));
 }
 async function updateBook(changes) {
   const value = { ...accounts.book, ...changes };
@@ -664,7 +721,7 @@ function garage(list) {
         "</button>" +
         '<div class="soft">' +
         esc(
-          [r.meta.year, r.meta.plate, r.meta.folder]
+          [r.meta.year, r.meta.plate, r.meta.folder, r.meta.category]
             .filter(Boolean)
             .join(" · "),
         ) +
@@ -694,27 +751,27 @@ function garage(list) {
       );
     })
     .join("");
-  return (
-    heading("Гараж", btn("new:car", "Добавить автомобиль", "plus", "primary")) +
-    (contents
-      ? '<div class="grid">' + contents + "</div>" + more()
-      : '<div class="card">' + symbol("car") + empty("car") + "</div>")
-  );
+  return '<div class="grid">' + contents + "</div>";
 }
 function listing(k) {
   const list = items(k);
   if (k === "finance") return finances(list);
-  if (k === "car") return garage(list);
-  return (
-    heading(
-      sections[k][0],
-      btn("new:" + k, sections[k][2], "plus", "primary"),
-    ) +
-    (list.length ? filter() : "") +
-    (list.length
-      ? cards(list)
-      : '<div class="card">' + symbol(k) + empty(k) + "</div>" + more())
-  );
+  return library.screen(k, list, garage);
+}
+function refreshResults() {
+  const node = $("#section-list");
+  if (node) node.innerHTML = library.present(page, items(page), garage);
+}
+async function sectionData(payload) {
+  const result = await api("list", payload);
+  if (types.includes(payload.section) && payload.section !== "finance") {
+    while (result.next) {
+      const block = await api("list", { ...payload, before: result.next });
+      result.items.push(...block.items);
+      result.next = block.next;
+    }
+  }
+  return result;
 }
 function chat() {
   const log = rows.filter((r) => r.meta.thread === thread).reverse();
@@ -853,7 +910,20 @@ function settings() {
       pref.start,
     ) +
     "</select></label></div>" +
-    field("Часовой пояс", "zone", pref.zone, "text", "required") +
+    '<label>Часовой пояс<select name="zone">' +
+    options(
+      [
+        ...new Set([
+          pref.zone,
+          "Asia/Tbilisi",
+          "Europe/Moscow",
+          "UTC",
+          ...(Intl.supportedValuesOf?.("timeZone") || []),
+        ]),
+      ].map((v) => [v, v.replaceAll("_", " ")]),
+      pref.zone,
+    ) +
+    "</select></label>" +
     '<div class="flex wrap">' +
     installButton() +
     btn("menus", "Порядок меню", "menu", "link") +
@@ -935,6 +1005,7 @@ function render() {
   if (page === "chat") window.scrollTo(0, document.body.scrollHeight);
 }
 function popup(label, content) {
+  modal.scrollTop = 0;
   delete modal.dataset.dirty;
   modal.innerHTML =
     '<div class="between"><h2>' +
@@ -964,12 +1035,6 @@ async function financeEditor(r, vehicle, mode = "out", preset = {}) {
     a.currency ||
     accounts.balances.find((b) => b.name === initial)?.currency ||
     "GEL";
-  const choices = (name, items) =>
-    '<datalist id="' +
-    name +
-    '">' +
-    items.map((t) => '<option value="' + esc(t) + '"></option>').join("") +
-    "</datalist>";
   const types = [
     ["out", "Расход"],
     ["in", "Доход"],
@@ -989,12 +1054,10 @@ async function financeEditor(r, vehicle, mode = "out", preset = {}) {
  <div class="two"><label>Тип операции<select name="direction">${options(types, original)}</select></label>
  ${field("Дата", "date", a.date || localDay(), "date", "required")}</div>
  <div class="two">${field("Сумма", "amount", a.minor != null ? (Math.abs(a.minor) / 100).toFixed(2) : "", "text", 'required inputmode="decimal" maxlength="14" placeholder="0,00" autofocus')}
- ${field("Валюта", "currency", currency, "text", 'required list="currencies" pattern="[A-Za-z]{3}" maxlength="3"')}</div>
- ${choices("currencies", [...new Set(["GEL", "USD", "EUR", "RUB", ...accounts.balances.map((b) => b.currency)])])}
+ ${currencyPicker(currency)}</div>
  <div class="two" id="regular">
- ${field("Счёт или кошелёк", "wallet", initial, "text", 'list="wallets" maxlength="64" placeholder="Наличные"')}
- <label>Категория<select name="folder"></select></label></div>
- ${choices("wallets", [...new Set([...accounts.wallets, "Наличные", "Карта"])])}
+ ${directory.picker("Счёт", "wallet", [...accounts.wallets, "Наличные", "Карта"], initial, "Без счёта")}
+ ${directory.picker("Категория", "folder", [], "", "Выбрать")}</div>
  <div class="two" id="move"><label>Откуда<select name="source" required></select></label><label>Куда<select name="toWallet" required></select></label></div>
  <small id="hint"></small>
  <div class="two" id="linked"><label>Автомобиль<select name="vehicle">${carOptions(linked)}</select></label>
@@ -1046,18 +1109,11 @@ async function financeEditor(r, vehicle, mode = "out", preset = {}) {
     );
     fields.amount.required = !service;
     fields.folder.required = service;
-    fields.folder.innerHTML = options(
-      [
-        ["", "Выбрать"],
-        ...[
-          ...new Set([
-            ...accounts.book[kind === "in" ? "in" : "out"],
-            ...(a.folder && original === kind ? [a.folder] : []),
-          ]),
-        ].map((n) => [n, n]),
-      ],
+    fields.folder.innerHTML = directory.selectItems(
+      accounts.book[kind === "in" ? "in" : "out"],
       original === kind ? a.folder : "",
     );
+    fields.folder.dataset.before = fields.folder.value;
     $("#hint").textContent =
       kind === "plan"
         ? "Дата задаёт срок платежа. Расход появится после отметки об оплате."
@@ -1079,7 +1135,7 @@ async function financeEditor(r, vehicle, mode = "out", preset = {}) {
   fields.intervalKm.oninput = () =>
     (fields.mileage.required = !!fields.intervalKm.value);
   fields.source.onchange = transfers;
-  fields.currency.oninput = () => {
+  fields.currency.onchange = () => {
     if (fields.direction.value === "transfer") transfers();
   };
   fields.wallet.onchange = () => {
@@ -1090,8 +1146,10 @@ async function financeEditor(r, vehicle, mode = "out", preset = {}) {
   };
   sync();
 }
-function openEditor(k, r, vehicle) {
+async function openEditor(k, r, vehicle) {
   if (k === "finance") return financeEditor(r, vehicle);
+  await directory.refresh();
+  const scope = page === k ? library.state() : {};
   const a = r?.meta || {},
     kind =
       k === "inbox"
@@ -1121,26 +1179,63 @@ function openEditor(k, r, vehicle) {
         person: "Имя, контакты и связь",
         car: "Марка и модель",
         document: "Название и описание",
-        card: "Организация и номер карты лояльности",
+        card: "Название карты",
       }[k] || "Описание") +
       '<textarea autofocus name="body" rows="' +
-      (k === "note" ? 9 : 3) +
-      '" required maxlength="10000" placeholder="Введите текст">' +
+      (k === "note" ? 8 : k === "card" ? 2 : 3) +
+      '" required maxlength="10000" placeholder="' +
+      (k === "note"
+        ? "Первая строка — заголовок"
+        : k === "card"
+          ? "Магазин или программа лояльности"
+          : "Введите текст") +
+      '">' +
       esc(r?.body) +
       "</textarea></label>" +
-      field(
-        "Категория или папка",
-        "folder",
-        a.folder,
-        "text",
-        'maxlength="80"',
-      ) +
+      (k === "note" ? library.noteBar() : "") +
+      (k === "card" ? photoControl(icons) : "") +
+      '<div id="classify" class="two">' +
+      directory.fields(k, r ? a : scope) +
+      "</div>" +
+      (k === "task"
+        ? '<label>Приоритет<select name="priority">' +
+          options(
+            [
+              ["normal", "Обычный"],
+              ["high", "Высокий"],
+              ["low", "Низкий"],
+            ],
+            a.priority || "normal",
+          ) +
+          "</select></label>"
+        : "") +
+      (["task", "event"].includes(k)
+        ? '<div class="date-picks">' +
+          btn("day:0", "Сегодня", "", "chip") +
+          btn("day:1", "Завтра", "", "chip") +
+          btn("day:7", "Через неделю", "", "chip") +
+          "</div>"
+        : "") +
       (["event", "task", "document", "card", "person", "goal"].includes(k)
         ? '<div class="two">' +
           field(
-            k === "document" ? "Действует до" : "Дата",
+            ["document", "card"].includes(k)
+              ? "Действует до"
+              : k === "person"
+                ? "День рождения"
+                : k === "goal"
+                  ? "Срок"
+                  : "Дата",
             "date",
-            a.date || (k === "event" ? localDay() : ""),
+            a.date ||
+              (k === "event"
+                ? scope.tab === "month"
+                  ? scope.day ||
+                    (scope.month ? scope.month + "-01" : localDay())
+                  : localDay()
+                : k === "task" && scope.tab === "today"
+                  ? localDay()
+                  : ""),
             "date",
             k === "event" ? "required" : "",
           ) +
@@ -1180,14 +1275,74 @@ function openEditor(k, r, vehicle) {
           check("Прежний автомобиль", "former", a.former)
         : "") +
       (k === "task" ? check("Выполнено", "done", a.done) : "") +
-      (k === "note" ? check("Закрепить", "pinned", a.pinned) : "") +
-      check(
-        "Личная запись, скрыть от ИИ",
-        "private",
-        r ? r.private : ["document", "card", "car"].includes(k),
-      ) +
+      (k === "note"
+        ? '<div class="flex wrap">' +
+          check("Закрепить", "pinned", a.pinned) +
+          check(
+            "В архиве",
+            "archived",
+            a.archived || (!r && scope.tab === "archive"),
+          ) +
+          "</div>"
+        : "") +
+      (k === "card"
+        ? '<small class="secure">' +
+          icons("lock-keyhole") +
+          "Только карты лояльности. Изображение скрыто от ИИ. Не загружайте банковские карты.</small>"
+        : check(
+            "Личная запись, скрыть от ИИ",
+            "private",
+            r ? r.private : ["document", "car"].includes(k),
+          )) +
       '<button class="primary">Сохранить</button></form>',
   );
+  const form = $("#edit");
+  if (k === "card") bindPhoto(form, a.photo ? r.id : null, api);
+  if (k === "inbox")
+    form.elements.kind.onchange = () => {
+      $(".choice-form")?.remove();
+      $("#classify").innerHTML = directory.fields(form.elements.kind.value, {
+        folder: form.elements.folder.value,
+        category: form.elements.category.value,
+      });
+    };
+  if (k === "note") {
+    const area = form.elements.body;
+    const measure = () =>
+      ($("#chars").textContent =
+        area.value.length.toLocaleString("ru") + " / 10 000");
+    area.oninput = measure;
+    measure();
+    area.onkeydown = (e) => {
+      if (
+        e.key === "Enter" &&
+        !e.shiftKey &&
+        !e.isComposing &&
+        area.selectionStart === area.selectionEnd
+      ) {
+        const prev = area.value.slice(0, area.selectionStart).split("\n").pop();
+        const mark = prev.match(/^(• |- \[[ xX]\] )/);
+        if (mark) {
+          e.preventDefault();
+          if (mark[0] === prev)
+            area.setRangeText(
+              "",
+              area.selectionStart - prev.length,
+              area.selectionEnd,
+              "end",
+            );
+          else
+            area.setRangeText(
+              "\n" + (prev.startsWith("•") ? "• " : "- [ ] "),
+              area.selectionStart,
+              area.selectionEnd,
+              "end",
+            );
+          area.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }
+    };
+  }
 }
 async function view(r, processNow = false) {
   const a = r.meta;
@@ -1198,8 +1353,11 @@ async function view(r, processNow = false) {
     '<div class="stack"><div class="soft">' +
       esc(describe(r)) +
       '</div><div class="paper">' +
-      esc(r.body) +
+      (a.kind === "note" ? library.noteMarkup(r) : esc(r.body)) +
       "</div>" +
+      (a.photo && r.active
+        ? '<button type="button" class="pass-photo" aria-label="Развернуть изображение карты" disabled>Загрузка изображения…</button><small>Нажмите на изображение для показа на весь экран</small>'
+        : "") +
       (a.progress != null
         ? '<progress max="100" value="' + a.progress + '"></progress>'
         : "") +
@@ -1213,6 +1371,14 @@ async function view(r, processNow = false) {
         ? btn("vehicle:" + a.vehicle, "История этого авто", "car-front", "link")
         : "") +
       '<div class="flex wrap">' +
+      (a.kind === "note" && r.active
+        ? btn(
+            "archiveNote:" + r.id,
+            a.archived ? "Вернуть" : "В архив",
+            "archive",
+            "link",
+          )
+        : "") +
       (r.active && a.kind === "car"
         ? btn("cost:" + r.id, "Добавить расход", "plus", "link") +
           btn("service:" + r.id, "Обслуживание", "settings-2", "link") +
@@ -1225,6 +1391,7 @@ async function view(r, processNow = false) {
       (r.active ? btn("delete:" + r.id, "Удалить", "trash-2", "danger") : "") +
       '</div><div id="extraction"></div></div>',
   );
+  if (a.photo && r.active) await displayPhoto(modal, r.id, api);
   if (r.private || !r.active) return;
   const area = $("#extraction");
   area.textContent = processNow ? "Извлекаю факты…" : "Проверяю статус…";
@@ -1316,7 +1483,7 @@ async function preferences(value) {
 }
 async function persist(r, changes) {
   const { kind, ...data } = r.meta;
-  await api("save", {
+  const saved = await api("save", {
     key: id(),
     revision: r.id,
     body: r.body,
@@ -1327,6 +1494,7 @@ async function persist(r, changes) {
   });
   await load();
   render();
+  return saved;
 }
 let navSeq = 0;
 const backStack = [];
@@ -1335,11 +1503,12 @@ async function navigate(k, filter = {}, restore = false) {
   modal.close();
   const previous = {
     page,
+    scope: structuredClone(library.state()),
     filter: structuredClone(selection),
     thread,
     scroll: window.scrollY,
   };
-  const data = await api("list", {
+  const data = await sectionData({
     section: keys.includes(k) ? k : undefined,
     filter: k === "finance" ? filter : undefined,
     thread: k === "chat" ? thread : undefined,
@@ -1354,6 +1523,8 @@ async function navigate(k, filter = {}, restore = false) {
     if (backStack.length > 100) backStack.shift();
   }
   selection = filter;
+  library.reset();
+  if (restore) Object.assign(library.state(), backStack.at(-1)?.scope);
   if (filter.flow) chartFlow = filter.flow;
   if (data.cars) accounts = data;
   rows = data.items;
@@ -1381,6 +1552,67 @@ async function act(action) {
   const r =
     rows.find((row) => row.id === key) || extra.find((row) => row.id === key);
   switch (op) {
+    case "calendarDay":
+      library.state().day = library.state().day === key ? "" : key;
+      return refreshResults();
+    case "calendarMonth":
+      library.state().month = key;
+      library.state().day = "";
+      return refreshResults();
+    case "layout":
+      library.toggleLayout();
+      return render();
+    case "scope":
+      library.state().tab = key;
+      return render();
+    case "resetScope":
+      library.reset();
+      if (["event", "task"].includes(page)) library.state().tab = "all";
+      return render();
+    case "addChoice":
+      return directory.start(key);
+    case "cancelChoice":
+      $(".choice-form")?.remove();
+      return;
+    case "acceptChoice": {
+      pending = true;
+      try {
+        await directory.commit($("#modal form"));
+        modal.querySelector(".err").textContent = "";
+      } finally {
+        pending = false;
+      }
+      return;
+    }
+    case "format":
+      return library.format(key, $("#edit textarea"));
+    case "day": {
+      const d = new Date(localDay() + "T00:00:00Z");
+      d.setUTCDate(d.getUTCDate() + Number(key));
+      $("#edit").elements.date.value = d.toISOString().slice(0, 10);
+      modal.dataset.dirty = "true";
+      return;
+    }
+    case "checkline": {
+      if (!r?.active || r.meta.kind !== "note") return;
+      const index = Number(action.split(":")[2]),
+        lines = r.body.split("\n");
+      lines[index] = lines[index].replace(/^- \[([ xX])\] /, (_, v) =>
+        v === " " ? "- [x] " : "- [ ] ",
+      );
+      pending = true;
+      try {
+        const saved = await persist(r, { body: lines.join("\n") });
+        return await act("source:" + saved.id);
+      } finally {
+        pending = false;
+      }
+    }
+    case "pinNote":
+      return persist(r, { pinned: !r.meta.pinned });
+    case "archiveNote":
+      modal.close();
+      return persist(r, { archived: !r.meta.archived });
     case "chart":
       chartFlow = key;
       if (selection.category) return navigate("finance", commonFilter());
@@ -1499,7 +1731,7 @@ async function act(action) {
           "</div>",
       );
     case "close":
-      return modal.close();
+      return swipeBack();
     case "thread": {
       const oldThread = thread;
       const nextThread = key || id();
@@ -1631,12 +1863,21 @@ async function act(action) {
     case "export": {
       await load(false, "home");
       while (next) await load(true, "home");
+      const choices = await api("choices");
+      for (const r of rows)
+        if (r.meta.photo) r.image = (await api("photo", { id: r.id })).image;
       const a = document.createElement("a");
       a.href = URL.createObjectURL(
         new Blob(
           [
             JSON.stringify(
-              { version: 1, items: rows, settings: pref, book: accounts.book },
+              {
+                version: 2,
+                items: rows,
+                settings: pref,
+                book: accounts.book,
+                choices,
+              },
               null,
               2,
             ),
@@ -1656,6 +1897,8 @@ function commonFilter() {
   return rest;
 }
 async function submit(form) {
+  if (form.photoLoading) throw Error("Дождитесь подготовки изображения.");
+  if (form.querySelector(".choice-form")) await directory.commit(form);
   const data = Object.fromEntries(new FormData(form));
   if (form.id === "category") {
     const flow = form.dataset.flow,
@@ -1754,18 +1997,22 @@ async function submit(form) {
       private: !!data.private,
       ...data,
     };
-    body.private = data.direction === "transfer" || !!data.private;
+    body.private =
+      body.kind === "card" || data.direction === "transfer" || !!data.private;
+    if (body.kind === "card") body.image = form.photo;
     if (old?.private && !body.private) {
       if (!confirm("Разрешить передачу этой записи ИИ?")) return;
       body.share = true;
     }
-    for (const k of ["pinned", "done", "former"]) if (k in body) body[k] = true;
-    for (const key of ["wallet", "folder", "plate"])
+    for (const k of ["pinned", "done", "former", "archived"])
+      if (k in body) body[k] = true;
+    for (const key of ["wallet", "folder", "category", "plate"])
       if (key in body) body[key] = body[key].trim();
     for (const k of [
       "time",
       "date",
       "folder",
+      "category",
       "mileage",
       "progress",
       "vehicle",
@@ -1807,6 +2054,19 @@ async function submit(form) {
     }
     await api("save", body);
     modal.close();
+    const calendarOpen =
+      body.kind === "event" && library.state().tab === "month";
+    library.reset();
+    if (body.archived) library.state().tab = "archive";
+    if (body.kind === "task" && body.done) library.state().tab = "done";
+    if (body.kind === "event" && body.date < localDay())
+      library.state().tab = "all";
+    if (calendarOpen)
+      Object.assign(library.state(), {
+        tab: "month",
+        month: body.date.slice(0, 7),
+        day: body.date,
+      });
     if (
       page !== "home" &&
       page !== "timeline" &&
@@ -1850,7 +2110,12 @@ document.addEventListener("submit", async (event) => {
   }
 });
 document.addEventListener("input", (e) => {
-  if (modal.open && e.target.closest("form")) modal.dataset.dirty = "true";
+  if (e.target.id === "lib-query") {
+    library.state().query = e.target.value;
+    refreshResults();
+  }
+  if (modal.open && e.target.closest("#edit,#wallet,#category"))
+    modal.dataset.dirty = "true";
   if (e.target.id === "filter")
     for (const row of document.querySelectorAll("main .record"))
       row.hidden = !row.textContent
@@ -1858,6 +2123,17 @@ document.addEventListener("input", (e) => {
         .includes(e.target.value.trim().toLowerCase());
 });
 document.addEventListener("keydown", (e) => {
+  if (
+    (e.ctrlKey || e.metaKey) &&
+    e.key === "Enter" &&
+    modal.open &&
+    $("#edit") &&
+    !e.isComposing
+  ) {
+    e.preventDefault();
+    $("#edit").requestSubmit();
+    return;
+  }
   if (e.key === "Escape" && $(".shade")) act("dismiss");
   if (
     (e.ctrlKey || e.metaKey) &&
@@ -1880,6 +2156,7 @@ document.addEventListener("keydown", (e) => {
 });
 async function swipeBack() {
   if (pending) return;
+  if ($(".lightbox")) return $(".lightbox").close();
   if (modal.open) {
     if (
       modal.dataset.dirty === "true" &&
@@ -1973,4 +2250,33 @@ modal.ondrop = (e) => {
   const from = e.dataTransfer.getData("text/plain");
   if (to && keys.includes(from)) act("drop:" + from + ":" + to).catch(error);
 };
+const library = makeLibrary({
+  esc,
+  icons,
+  icon,
+  btn,
+  symbol,
+  options,
+  sections,
+  heading,
+  record,
+  empty,
+  localDay,
+  date,
+  more,
+});
+const directory = directoryUI({ esc, options, icon, api, id, saveFinance });
+document.addEventListener("change", (e) => {
+  if (e.target.dataset.scope) {
+    library.state()[e.target.dataset.scope] = e.target.value;
+    refreshResults();
+  }
+});
+modal.addEventListener("cancel", (e) => {
+  e.preventDefault();
+  swipeBack().catch(error);
+});
+modal.addEventListener("close", () => {
+  if (!modal.open) modal.replaceChildren();
+});
 boot();

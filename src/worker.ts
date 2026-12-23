@@ -167,10 +167,10 @@ async function authorize(header: string, key?: string) {
   for (let i = 0; i < a.length; i++) delta |= a[i] ^ b[i];
   return delta === 0;
 }
-async function read(req: Request) {
+async function read(req: Request, limit = 65536) {
   const reader = req.body?.getReader();
   if (!reader) throw new Failure(400);
-  const buf = new Uint8Array(65536);
+  const buf = new Uint8Array(limit);
   let length = 0;
   while (true) {
     const { done, value } = await reader.read();
@@ -227,7 +227,10 @@ export async function handle(
       return reply(row);
     }
     if (req.method !== "POST") throw new Failure(404);
-    const data: unknown = await read(req);
+    const data: unknown = await read(
+      req,
+      path === "/v1/life/save" ? 1465536 : 65536,
+    );
     if (path.startsWith("/v1/life/")) {
       memory.web = true;
       return reply(
@@ -245,7 +248,7 @@ export async function handle(
       if (
         (
           await memory.rows(
-            "SELECT id FROM messages WHERE id=? AND json_extract(meta,'$.kind') IN ('car','finance','book')",
+            "SELECT id FROM messages WHERE id=? AND json_extract(meta,'$.kind') IN ('car','finance','book','card','choice')",
             id,
           )
         ).length

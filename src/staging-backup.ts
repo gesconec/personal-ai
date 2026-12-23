@@ -16,6 +16,7 @@ const base = z.object({
 const record = base.extend({
   kind: z.literal(0),
   meta: z.string(),
+  image: z.string().nullable(),
   body: z.string(),
   created: z.iso.datetime(),
   private: z.union([z.literal(0), z.literal(1)]),
@@ -30,9 +31,9 @@ const envelope = z.tuple([
   }),
 ]);
 const snapshotSql = `
-  SELECT 0 AS kind, owner_id,id,external_id,body,created,private,revision,active,meta,rowid AS sequence FROM messages
+  SELECT 0 AS kind, owner_id,id,external_id,body,created,private,revision,active,meta,image,m.rowid AS sequence FROM messages m LEFT JOIN card_images USING(id)
   UNION ALL
-  SELECT 1 AS kind, owner_id,id,external_id,NULL,NULL,NULL,NULL,NULL,NULL,rowid FROM tombstones
+  SELECT 1 AS kind, owner_id,id,external_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,rowid FROM tombstones
   ORDER BY kind,sequence LIMIT 20001
 `;
 const [command, path, destination] = process.argv.slice(2);
@@ -103,7 +104,9 @@ async function run() {
     // The drill restores the snapshot as of its creation time.
     await restore(target, archive, key, ledger, local);
     const memory = new Memory(target, local);
-    const recovered = await memory.rows("SELECT * FROM messages ORDER BY id");
+    const recovered = await memory.rows(
+      "SELECT m.*,i.image FROM messages m LEFT JOIN card_images i USING(id) ORDER BY id",
+    );
     const removed = await memory.rows("SELECT * FROM tombstones ORDER BY id");
     const order = (a: { id?: unknown }, b: { id?: unknown }) =>
       String(a.id).localeCompare(String(b.id), "en");
