@@ -31,6 +31,19 @@ export class Local implements Store {
     this.db.exec(
       readFileSync(new URL("../migrations/0006.sql", import.meta.url), "utf8"),
     );
+    if (
+      !this.db
+        .prepare(
+          "SELECT name FROM pragma_table_info('reminder_delivery') WHERE name='last_error'",
+        )
+        .get()
+    )
+      this.db.exec(
+        readFileSync(
+          new URL("../migrations/0007.sql", import.meta.url),
+          "utf8",
+        ),
+      );
   }
   async batch(list: Statement[]) {
     this.db.exec("BEGIN IMMEDIATE");

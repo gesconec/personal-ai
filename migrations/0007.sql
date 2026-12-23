@@ -1,0 +1,1 @@
+ALTER TABLE reminder_delivery ADD COLUMN last_error TEXT;

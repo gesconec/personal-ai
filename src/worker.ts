@@ -318,7 +318,10 @@ async function deliverTelegram(env: Env) {
       "https://api.telegram.org/bot" + token + "/sendMessage",
       {
         method: "POST",
-        redirect: "error",
+        // "error" needs the fetch_redirect_error compatibility flag; without it
+        // fetch throws before the request. "manual" surfaces a redirect as a
+        // non-ok response, which is treated as a failed delivery and retried.
+        redirect: "manual",
         signal: AbortSignal.timeout(6000),
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -328,11 +331,20 @@ async function deliverTelegram(env: Env) {
         }),
       },
     );
+    const payload: unknown = await result.json().catch(() => null);
     if (
       !result.ok ||
-      !z.object({ ok: z.literal(true) }).safeParse(await result.json()).success
-    )
-      throw new Error("Telegram did not accept the reminder");
+      !z.object({ ok: z.literal(true) }).safeParse(payload).success
+    ) {
+      const described = z
+        .object({ description: z.string().max(200) })
+        .safeParse(payload);
+      throw new Error(
+        "Telegram " +
+          result.status +
+          (described.success ? ": " + described.data.description : ""),
+      );
+    }
   });
 }
 async function poke(env: Env) {

@@ -97,7 +97,7 @@ export async function restore(
       (r.reminderSent || sentSchedules.has(schedule))
     )
       await m.rows(
-        "INSERT OR IGNORE INTO reminder_delivery VALUES(?,'sent',1,0,NULL)",
+        "INSERT OR IGNORE INTO reminder_delivery(schedule,status,attempts,next_at,lease) VALUES(?,'sent',1,0,NULL)",
         schedule,
       );
   }

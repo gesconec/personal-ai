@@ -27,6 +27,7 @@ try {
       .replaceAll("\n", " ")
       .replaceAll(";", ";\n"),
   );
+  await db.exec(readFileSync("migrations/0007.sql", "utf8"));
   const call = async (path, payload) => {
     const r = await worker.fetch(
       new Request("http://localhost/v1/" + path, {
@@ -197,6 +198,14 @@ try {
   let delivered = 0;
   try {
     globalThis.fetch = async (_url, request) => {
+      // workerd rejects redirect:"error" without the fetch_redirect_error
+      // compatibility flag, failing every delivery before the request is sent.
+      assert.ok(
+        request.redirect === undefined ||
+          request.redirect === "follow" ||
+          request.redirect === "manual",
+        "fetch redirect must be follow/manual (error needs a compatibility flag)",
+      );
       const message = JSON.parse(request.body);
       assert.equal(message.chat_id, "4242");
       assert.match(message.text, /тестовый заказ/);

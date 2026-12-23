@@ -234,17 +234,22 @@ export async function deliverReminders(
     );
     if (!current) continue;
     let delivered = false;
+    let lastError: string | null = null;
     try {
       await send(String(current.title), String(current.kind));
       delivered = true;
-    } catch {
+    } catch (error) {
       // Keep the reminder visible and retry a failed delivery.
+      lastError = (
+        error instanceof Error ? error.message : String(error)
+      ).slice(0, 300);
     }
     const attempt = Number(claim.attempts);
     await m.rows(
-      "UPDATE reminder_delivery SET status=?,next_at=?,lease=NULL WHERE schedule=? AND lease=?",
+      "UPDATE reminder_delivery SET status=?,next_at=?,lease=NULL,last_error=? WHERE schedule=? AND lease=?",
       delivered ? "sent" : attempt >= 5 ? "failed" : "waiting",
       m.now() + Math.min(60, attempt * 5) * 60000,
+      delivered ? null : lastError,
       row.schedule,
       lease,
     );
