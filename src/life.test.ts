@@ -111,6 +111,33 @@ test("short relative delays keep second precision and drive the next alarm", asy
   assert.equal(await nextReminderAt(memory), now + 15000);
 });
 
+test("short-delay reminders bypass the unified model planner and keep second precision", async () => {
+  const now = Date.UTC(2026, 0, 13, 10, 0, 0);
+  let planActionsCalls = 0;
+  const memory = new Memory(
+    new Local(),
+    {
+      planActions: async () => {
+        planActionsCalls++;
+        return { finance: [], reminders: [] };
+      },
+    },
+    () => now,
+  );
+  const { post } = client(memory);
+  const reply = await post("life/talk", {
+    thread: id(),
+    key: id(),
+    query: "Напомни встать через 15 секунд",
+    zone: "Asia/Tbilisi",
+  });
+  const body = (await post("life/versions", { id: reply.id }))[0].body;
+  assert.match(body, /Напомню/);
+  assert.equal(planActionsCalls, 0);
+  const home = await post("life/list", { section: "home" });
+  assert.equal(home.notifications[0].due, now + 15000);
+});
+
 test("the reminder alarm delivers due notifications and reschedules", async () => {
   const local = new Local();
   const memory = new Memory(local, {}, () => Date.UTC(2026, 0, 13, 10));

@@ -364,9 +364,12 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     null,
     JSON.stringify({ thread, kind: "user" }),
   );
-  // One message may mix finance entries with reminders/events/tasks; the
-  // unified planner extracts both so neither part is lost or misread.
-  if ((createReminder || financeAction) && m.ai.planActions) {
+  // Only genuinely mixed messages (finance AND reminders together) need the
+  // unified planner. Pure reminders use the dedicated branch below, which
+  // resolves short relative delays ("через 15 секунд") locally with second
+  // precision — a model round trip would eat the interval and only sees whole
+  // minutes.
+  if (createReminder && financeAction && m.ai.planActions) {
     const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
     try {
       const { book, balances } = await garage(m);
