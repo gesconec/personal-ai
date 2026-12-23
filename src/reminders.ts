@@ -25,6 +25,7 @@ export const reminderDraft = z.strictObject({
     .nullable(),
 });
 type Draft = z.infer<typeof reminderDraft>;
+export type ReminderDraft = Draft;
 export type ReminderPlanner = (input: {
   query: string;
   now: string;

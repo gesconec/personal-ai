@@ -7,6 +7,7 @@ import {
   remindersForHome,
   reminderTimestamp,
   zoneSchema,
+  type ReminderDraft,
 } from "./reminders.js";
 import {
   asksFinance,
@@ -17,6 +18,7 @@ import {
   interpretFinanceActions,
   ledger,
   saveBook,
+  type FinanceActionDraft,
 } from "./ledger.js";
 import {
   Memory,
@@ -125,6 +127,189 @@ export interface Dialogue {
     finances?: NonNullable<Awaited<ReturnType<typeof financialContext>>>;
   }): Promise<{ answer: string; ids: string[] }>;
 }
+async function recordReminderDrafts(
+  m: Memory,
+  drafts: ReminderDraft[],
+  key: string,
+  timeZone: string,
+): Promise<string> {
+  const lines: string[] = [];
+  for (let i = 0; i < drafts.length; i++) {
+    const draft = drafts[i];
+    const itemKey = i === 0 ? key : crypto.randomUUID();
+    if (!draft.date) {
+      lines.push(
+        `«${draft.title}»: укажите дату и время, например «завтра в 18:00».`,
+      );
+      continue;
+    }
+    let [existing] = await m.rows(
+      "SELECT id,body,meta,active FROM messages WHERE external_id=?",
+      "item." + itemKey,
+    );
+    if (!existing) {
+      try {
+        const saved = (await life(m, "save", {
+          key: itemKey,
+          kind: draft.kind,
+          body: draft.title,
+          date: draft.date,
+          time: draft.time ?? "09:00",
+          notify: true,
+          zone: timeZone,
+          private: true,
+        })) as { id: string };
+        [existing] = await m.rows(
+          "SELECT id,body,meta,active FROM messages WHERE id=?",
+          saved.id,
+        );
+      } catch (error) {
+        if (!(error instanceof Failure) || ![409, 422].includes(error.code))
+          throw error;
+        if (error.code === 409)
+          [existing] = await m.rows(
+            "SELECT id,body,meta,active FROM messages WHERE external_id=?",
+            "item." + itemKey,
+          );
+        else {
+          lines.push(
+            `«${draft.title}»: это время уже прошло или недоступно в выбранном часовом поясе. Укажите другое время.`,
+          );
+          continue;
+        }
+      }
+    }
+    if (existing?.active) {
+      const { meta } = format(existing);
+      const type = {
+        task: "Задачи",
+        event: "Календарь",
+        reminder: "Напоминания",
+      }[meta.kind as "task" | "event" | "reminder"];
+      lines.push(
+        `Добавлено в раздел «${type}». ${existing.body}\nНапомню ${meta.date.split("-").reverse().join(".")} в ${meta.time} (${meta.reminderZone}).`,
+      );
+    } else if (existing) {
+      lines.push(
+        "Это напоминание уже было создано. Его актуальную версию можно найти в соответствующем разделе.",
+      );
+    }
+  }
+  return lines.length
+    ? lines.join("\n\n")
+    : "Укажите дату и время в просьбе. Например, «Напомни завтра в 18:00 забрать заказ».";
+}
+
+async function recordFinanceDrafts(
+  m: Memory,
+  drafts: FinanceActionDraft[],
+  key: string,
+  book: { in: string[]; out: string[] },
+  balances: { name: string; currency: string; balance: number }[],
+  timeZone: string,
+  localized: (ru: string, en: string, ka: string) => string,
+): Promise<string> {
+  const norm = (s: string) => s.normalize("NFKC").toLowerCase();
+  const resolved: {
+    draft: FinanceActionDraft;
+    account: (typeof balances)[number] | undefined;
+    currency: string;
+  }[] = [];
+  for (const draft of drafts) {
+    const account = draft.account
+      ? balances.find((b) => norm(b.name) === norm(draft.account!))
+      : undefined;
+    if (draft.account && !account)
+      return localized(
+        `Счёт «${draft.account}» не найден. Доступны: ${balances.map((b) => b.name).join(", ") || "нет счетов"}.`,
+        `Account “${draft.account}” not found. Available: ${balances.map((b) => b.name).join(", ") || "none"}.`,
+        `ანგარიში „${draft.account}“ ვერ მოიძებნა.`,
+      );
+    const currency = account?.currency ?? draft.currency;
+    if (!currency)
+      return localized(
+        "Уточните валюту или счёт, например «10 лари на BOG».",
+        "Specify a currency or account, e.g. “10 GEL to BOG”.",
+        "მიუთითეთ ვალუტა ან ანგარიში.",
+      );
+    if (account && draft.currency && draft.currency !== account.currency)
+      return localized(
+        `Счёт ${account.name} ведётся в ${account.currency}, а не в ${draft.currency}.`,
+        `Account ${account.name} is kept in ${account.currency}, not ${draft.currency}.`,
+        `ანგარიში ${account.name} იწარმოება ${account.currency}-ში.`,
+      );
+    resolved.push({ draft, account, currency });
+  }
+  const today = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: timeZone,
+  }).format(m.now());
+  const lines: string[] = [];
+  for (let i = 0; i < resolved.length; i++) {
+    const { draft, account, currency } = resolved[i];
+    const minor =
+      Math.round(draft.amount * 100) * (draft.direction === "in" ? 1 : -1);
+    const list = draft.direction === "in" ? book.in : book.out;
+    const category =
+      draft.category && list.includes(draft.category)
+        ? draft.category
+        : list.includes("Другое")
+          ? "Другое"
+          : undefined;
+    const date = draft.date ?? today;
+    await life(m, "save", {
+      key: i === 0 ? key : crypto.randomUUID(),
+      kind: "finance",
+      body: draft.note,
+      minor,
+      currency,
+      wallet: account?.name,
+      folder: category,
+      date,
+      private: true,
+    });
+    const amountText =
+      (minor > 0 ? "+" : "−") +
+      (Math.abs(minor) / 100).toFixed(2) +
+      " " +
+      currency;
+    lines.push(
+      localized(
+        `${amountText}${account ? " на " + account.name : ""} · ${category ?? "Без категории"} · ${date.split("-").reverse().join(".")}`,
+        `${amountText}${account ? " to " + account.name : ""} · ${category ?? "Uncategorised"} · ${date}`,
+        `${amountText}${account ? " " + account.name + "-ზე" : ""} · ${category ?? "კატეგორიის გარეშე"} · ${date}`,
+      ),
+    );
+  }
+  const after = await garage(m);
+  const affected = [
+    ...new Map(
+      resolved
+        .filter((r) => r.account)
+        .map((r) => [r.account!.name + " " + r.currency, r.account!]),
+    ).values(),
+  ];
+  const balanceText = affected
+    .map((a) => {
+      const b = after.balances.find(
+        (x) => x.name === a.name && x.currency === a.currency,
+      );
+      return b
+        ? localized(
+            `Остаток ${a.name}: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
+            `Balance of ${a.name}: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
+            `${a.name}-ის ნაშთი: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
+          )
+        : "";
+    })
+    .filter(Boolean)
+    .join(" ");
+  const head =
+    lines.length > 1
+      ? localized("Записал:\n", "Recorded:\n", "ჩავწერე:\n")
+      : localized("Записал ", "Recorded ", "ჩავწერე ");
+  return head + lines.join("\n") + (balanceText ? "\n" + balanceText : "");
+}
+
 async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   const { thread, key, query, zone } = z
     .strictObject({
@@ -153,6 +338,8 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     style: "Отвечай кратко и дружелюбно.",
     language: "Русский",
   };
+  const localized = (ru: string, en: string, ka: string) =>
+    prefs.language === "ქართული" ? ka : prefs.language === "English" ? en : ru;
   const createReminder = reminderRequest(query);
   const financeQuestion = asksFinance(query);
   const financeAction = financeActionRequest(query);
@@ -174,6 +361,74 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     null,
     JSON.stringify({ thread, kind: "user" }),
   );
+  // One message may mix finance entries with reminders/events/tasks; the
+  // unified planner extracts both so neither part is lost or misread.
+  if ((createReminder || financeAction) && m.ai.planActions) {
+    const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
+    try {
+      const { book, balances } = await garage(m);
+      const plan = await m.ai.planActions({
+        query,
+        now: new Intl.DateTimeFormat("sv-SE", {
+          timeZone,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          hourCycle: "h23",
+        }).format(m.now()),
+        zone: timeZone,
+        accounts: balances.map(({ name, currency }) => ({ name, currency })),
+        categories: { in: book.in, out: book.out },
+        history: history.map((h) => ({
+          kind: String(h.kind),
+          body: String(h.body),
+        })),
+      });
+      if (plan && (plan.finance.length || plan.reminders.length)) {
+        const parts: string[] = [];
+        if (plan.reminders.length)
+          parts.push(
+            await recordReminderDrafts(m, plan.reminders, key, timeZone),
+          );
+        if (plan.finance.length)
+          parts.push(
+            book.assistantAccess
+              ? await recordFinanceDrafts(
+                  m,
+                  plan.finance,
+                  plan.reminders.length ? crypto.randomUUID() : key,
+                  book,
+                  balances,
+                  timeZone,
+                  localized,
+                )
+              : localized(
+                  "Чтобы я мог записывать операции, включите «Доступ ассистента» в разделе «Финансы» → «Настройки».",
+                  "To let me record entries, enable assistant access under Finances → Settings.",
+                  "ჩანაწერების დასამატებლად ჩართეთ ასისტენტის წვდომა ფინანსების პარამეტრებში.",
+                ),
+          );
+        return m.save(
+          {
+            key: ext + ".reply",
+            body: parts.filter(Boolean).join("\n\n"),
+            private: true,
+          },
+          null,
+          JSON.stringify({
+            thread,
+            kind: "assistant",
+            parent: user.id,
+            refs: [],
+          }),
+        );
+      }
+    } catch {
+      // Fall back to the separate finance/reminder branches below.
+    }
+  }
   if (createReminder) {
     const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
     const drafts = await interpretReminders(
@@ -183,71 +438,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       m.ai.planReminder,
       history.map((h) => ({ kind: String(h.kind), body: String(h.body) })),
     );
-    const lines: string[] = [];
-    for (let i = 0; i < drafts.length; i++) {
-      const draft = drafts[i];
-      const itemKey = i === 0 ? key : crypto.randomUUID();
-      if (!draft.date) {
-        lines.push(
-          `«${draft.title}»: укажите дату и время, например «завтра в 18:00».`,
-        );
-        continue;
-      }
-      let [existing] = await m.rows(
-        "SELECT id,body,meta,active FROM messages WHERE external_id=?",
-        "item." + itemKey,
-      );
-      if (!existing) {
-        try {
-          const saved = (await life(m, "save", {
-            key: itemKey,
-            kind: draft.kind,
-            body: draft.title,
-            date: draft.date,
-            time: draft.time ?? "09:00",
-            notify: true,
-            zone: timeZone,
-            private: true,
-          })) as { id: string };
-          [existing] = await m.rows(
-            "SELECT id,body,meta,active FROM messages WHERE id=?",
-            saved.id,
-          );
-        } catch (error) {
-          if (!(error instanceof Failure) || ![409, 422].includes(error.code))
-            throw error;
-          if (error.code === 409)
-            [existing] = await m.rows(
-              "SELECT id,body,meta,active FROM messages WHERE external_id=?",
-              "item." + itemKey,
-            );
-          else {
-            lines.push(
-              `«${draft.title}»: это время уже прошло или недоступно в выбранном часовом поясе. Укажите другое время.`,
-            );
-            continue;
-          }
-        }
-      }
-      if (existing?.active) {
-        const { meta } = format(existing);
-        const type = {
-          task: "Задачи",
-          event: "Календарь",
-          reminder: "Напоминания",
-        }[meta.kind as "task" | "event" | "reminder"];
-        lines.push(
-          `Добавлено в раздел «${type}». ${existing.body}\nНапомню ${meta.date.split("-").reverse().join(".")} в ${meta.time} (${meta.reminderZone}).`,
-        );
-      } else if (existing) {
-        lines.push(
-          "Это напоминание уже было создано. Его актуальную версию можно найти в соответствующем разделе.",
-        );
-      }
-    }
-    const message = lines.length
-      ? lines.join("\n\n")
-      : "Укажите дату и время в просьбе. Например, «Напомни завтра в 18:00 забрать заказ».";
+    const message = await recordReminderDrafts(m, drafts, key, timeZone);
     return m.save(
       { key: ext + ".reply", body: message, private: true },
       null,
@@ -273,8 +464,6 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       null,
       JSON.stringify({ thread, kind: "assistant", parent: user.id, refs: [] }),
     );
-  const localized = (ru: string, en: string, ka: string) =>
-    prefs.language === "ქართული" ? ka : prefs.language === "English" ? en : ru;
   if (financeAction) {
     const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
     const say = (body: string) =>
@@ -314,113 +503,16 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           "მიუთითეთ თანხა, მაგალითად „დაამატე 10 ლარი BOG-ზე“.",
         ),
       );
-    const norm = (s: string) => s.normalize("NFKC").toLowerCase();
-    const resolved: {
-      draft: (typeof drafts)[number];
-      account: (typeof balances)[number] | undefined;
-      currency: string;
-    }[] = [];
-    for (const draft of drafts) {
-      const account = draft.account
-        ? balances.find((b) => norm(b.name) === norm(draft.account!))
-        : undefined;
-      if (draft.account && !account)
-        return say(
-          localized(
-            `Счёт «${draft.account}» не найден. Доступны: ${balances.map((b) => b.name).join(", ") || "нет счетов"}.`,
-            `Account “${draft.account}” not found. Available: ${balances.map((b) => b.name).join(", ") || "none"}.`,
-            `ანგარიში „${draft.account}“ ვერ მოიძებნა.`,
-          ),
-        );
-      const currency = account?.currency ?? draft.currency;
-      if (!currency)
-        return say(
-          localized(
-            "Уточните валюту или счёт, например «10 лари на BOG».",
-            "Specify a currency or account, e.g. “10 GEL to BOG”.",
-            "მიუთითეთ ვალუტა ან ანგარიში.",
-          ),
-        );
-      if (account && draft.currency && draft.currency !== account.currency)
-        return say(
-          localized(
-            `Счёт ${account.name} ведётся в ${account.currency}, а не в ${draft.currency}.`,
-            `Account ${account.name} is kept in ${account.currency}, not ${draft.currency}.`,
-            `ანგარიში ${account.name} იწარმოება ${account.currency}-ში.`,
-          ),
-        );
-      resolved.push({ draft, account, currency });
-    }
-    const today = new Intl.DateTimeFormat("sv-SE", {
-      timeZone: timeZone,
-    }).format(m.now());
-    const lines: string[] = [];
-    for (let i = 0; i < resolved.length; i++) {
-      const { draft, account, currency } = resolved[i];
-      const minor =
-        Math.round(draft.amount * 100) * (draft.direction === "in" ? 1 : -1);
-      const list = draft.direction === "in" ? book.in : book.out;
-      const category =
-        draft.category && list.includes(draft.category)
-          ? draft.category
-          : list.includes("Другое")
-            ? "Другое"
-            : undefined;
-      const date = draft.date ?? today;
-      await life(m, "save", {
-        key: i === 0 ? key : crypto.randomUUID(),
-        kind: "finance",
-        body: draft.note,
-        minor,
-        currency,
-        wallet: account?.name,
-        folder: category,
-        date,
-        private: true,
-      });
-      const amountText =
-        (minor > 0 ? "+" : "−") +
-        (Math.abs(minor) / 100).toFixed(2) +
-        " " +
-        currency;
-      lines.push(
-        localized(
-          `${amountText}${account ? " на " + account.name : ""} · ${category ?? "Без категории"} · ${date.split("-").reverse().join(".")}`,
-          `${amountText}${account ? " to " + account.name : ""} · ${category ?? "Uncategorised"} · ${date}`,
-          `${amountText}${account ? " " + account.name + "-ზე" : ""} · ${category ?? "კატეგორიის გარეშე"} · ${date}`,
-        ),
-      );
-    }
-    const after = await garage(m);
-    const affected = [
-      ...new Map(
-        resolved
-          .filter((r) => r.account)
-          .map((r) => [r.account!.name + " " + r.currency, r.account!]),
-      ).values(),
-    ];
-    const balanceText = affected
-      .map((a) => {
-        const b = after.balances.find(
-          (x) => x.name === a.name && x.currency === a.currency,
-        );
-        return b
-          ? localized(
-              `Остаток ${a.name}: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
-              `Balance of ${a.name}: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
-              `${a.name}-ის ნაშთი: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
-            )
-          : "";
-      })
-      .filter(Boolean)
-      .join(" ");
-    const head =
-      lines.length > 1
-        ? localized("Записал:\n", "Recorded:\n", "ჩავწერე:\n")
-        : localized("Записал ", "Recorded ", "ჩავწერე ");
-    return say(
-      head + lines.join("\n") + (balanceText ? "\n" + balanceText : ""),
+    const message = await recordFinanceDrafts(
+      m,
+      drafts,
+      key,
+      book,
+      balances,
+      timeZone,
+      localized,
     );
+    return say(message);
   }
   const finances = financeQuestion
     ? await financialContext(m, query, "zone" in prefs ? prefs.zone : "UTC")

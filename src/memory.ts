@@ -178,6 +178,17 @@ export const candidates = z.strictObject({
 export interface Provider {
   planReminder?: import("./reminders.js").ReminderPlanner;
   planFinance?: import("./ledger.js").FinancePlanner;
+  planActions?: (input: {
+    query: string;
+    now: string;
+    zone: string;
+    accounts: { name: string; currency: string }[];
+    categories: { in: string[]; out: string[] };
+    history: { kind: string; body: string }[];
+  }) => Promise<{
+    finance: import("./ledger.js").FinanceActionDraft[];
+    reminders: import("./reminders.js").ReminderDraft[];
+  } | null>;
   respond?: import("./life.js").Dialogue;
   nearest?: (m: Memory, query: number[]) => Promise<Map<string, number>>;
   profile?: string;

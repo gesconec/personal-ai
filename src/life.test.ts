@@ -555,6 +555,86 @@ test("a named time without a date is scheduled for today", async () => {
   assert.equal(home.notifications[0].due, Date.UTC(2026, 11, 5, 19, 59));
 });
 
+test("a mixed message records finance entries and a calendar event together", async () => {
+  const memory = new Memory(
+    new Local(),
+    {
+      planActions: async ({ query }) => {
+        if (query.includes("лари") && query.includes("встреч"))
+          return {
+            finance: [
+              {
+                amount: 3,
+                currency: "GEL",
+                direction: "in",
+                account: "Наличные",
+                category: null,
+                note: "Доход",
+                date: null,
+              },
+              {
+                amount: 15,
+                currency: "GEL",
+                direction: "in",
+                account: "BOG",
+                category: null,
+                note: "Доход",
+                date: null,
+              },
+            ],
+            reminders: [
+              {
+                kind: "event",
+                title: "Встреча",
+                date: "2026-12-25",
+                time: null,
+              },
+            ],
+          };
+        return null;
+      },
+    },
+    () => Date.UTC(2026, 11, 5, 10),
+  );
+  const { post } = client(memory);
+  const book = await post("life/garage");
+  await post("life/book", {
+    key: id(),
+    version: book.bookVersion,
+    value: {
+      ...book.book,
+      assistantAccess: true,
+      openings: [
+        { name: "BOG", currency: "GEL", opening: 0 },
+        { name: "Наличные", currency: "GEL", opening: 0 },
+      ],
+    },
+  });
+  const reply = await post("life/talk", {
+    thread: id(),
+    key: id(),
+    query:
+      "Добавь 3 лари в наличные, создай встречу на 25 декабря и добавь 15 лари на счет BOG",
+    zone: "UTC",
+  });
+  const body = (await post("life/versions", { id: reply.id }))[0].body;
+  assert.match(body, /\+3\.00 GEL/);
+  assert.match(body, /\+15\.00 GEL/);
+  assert.match(body, /Календарь/);
+  assert.match(body, /25\.12\.2026/);
+  const fin = await memory.rows(
+    "SELECT json_extract(meta,'$.minor') AS minor,json_extract(meta,'$.wallet') AS wallet FROM messages WHERE active=1 AND json_extract(meta,'$.kind')='finance' ORDER BY rowid",
+  );
+  assert.equal(fin.length, 2);
+  assert.equal(fin[0].minor, 300);
+  assert.equal(fin[0].wallet, "Наличные");
+  assert.equal(fin[1].minor, 1500);
+  assert.equal(fin[1].wallet, "BOG");
+  const home = await post("life/list", { section: "home" });
+  assert.equal(home.notifications.length, 1);
+  assert.equal(home.notifications[0].kind, "event");
+});
+
 test("Telegram accepts only authenticated owner DMs and records one reply on redelivery", async () => {
   const memory = new Memory(new Local(), {
     respond: async () => ({ answer: "Париж", ids: [] }),

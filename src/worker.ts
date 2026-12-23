@@ -100,6 +100,18 @@ export function deepseek(
             input,
           ),
         ).operations,
+    planActions: async (input) =>
+      z
+        .object({
+          finance: z.array(financeActionDraft).max(8),
+          reminders: z.array(reminderDraft).max(8),
+        })
+        .parse(
+          await ask(
+            'The owner’s message may request finance entries AND reminders/calendar events/tasks. Extract ALL of them regardless of word order, connectors (и/а/comma), typos or slang. Output JSON {"finance":[{amount,currency,direction,account,category,note,date},...],"reminders":[{kind,title,date,time},...]}. Finance: amount is a positive decimal; currency is a 3-letter code from words (лари=GEL, доллар=USD, рубль=RUB, евро=EUR) or the account; direction is in for income, out for expense; account must exactly match a given account name or null; category is one of the given categories for that direction or null; note is a short label in the owner’s language; date is YYYY-MM-DD or null for today; each amount belongs to the account named nearest to it. Reminders: kind is task/event/reminder (honor an explicit choice); title is concise in the owner’s language without date/time words; a named time without a date (e.g. «на 19:59») means today; date is YYYY-MM-DD or null only if truly ambiguous; time is HH:MM or null. Put money operations ONLY in finance and reminders/events/tasks ONLY in reminders. Use the dialogue history to resolve references like «туда же»/«ещё». Never invent accounts, amounts or dates. If nothing is requested return {"finance":[],"reminders":[]}.',
+            input,
+          ),
+        ),
     respond: async (input) =>
       z
         .strictObject({
