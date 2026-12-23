@@ -28,6 +28,13 @@ test("reminder requests create the selected section once and show their time on 
             date: "2026-01-14",
             time: "17:00",
           };
+        if (query.includes("заказ"))
+          return {
+            kind: "task",
+            title: "Забрать заказ",
+            date: "2026-01-13",
+            time: "01:00",
+          };
         return null;
       },
     },
@@ -38,7 +45,7 @@ test("reminder requests create the selected section once and show their time on 
   for (const query of [
     "Запланируй встречу, выставка завтра",
     "Создай задачу, звонок завтра",
-    "Напомни завтра в 18:00 забрать заказ",
+    "Просто напомни завтра в 18:00 забрать заказ",
   ]) {
     const payload = { thread, key: id(), query, zone: "Asia/Tbilisi" };
     const reply = await post("life/talk", payload);

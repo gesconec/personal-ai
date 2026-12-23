@@ -86,10 +86,11 @@ export async function interpretReminder(
   planner?: ReminderPlanner,
 ): Promise<Draft | null> {
   const local = localClock(now, zone);
+  let model: Draft | null = null;
   if (planner) {
     try {
       const parsed = await planner({ query, now: local, zone });
-      if (parsed) return reminderDraft.parse(parsed);
+      if (parsed) model = reminderDraft.parse(parsed);
     } catch {
       // Common date and time formats remain available without the model.
     }
@@ -128,14 +129,13 @@ export async function interpretReminder(
     );
     [date, clock] = target.split("T");
   }
-  if (!date && clock) date = local.slice(0, 10);
   const kind = /просто напомни|отдельн\p{L}* напоминан/iu.test(query)
     ? "reminder"
     : /встреч|календар|событи|meeting|event|შეხვედრ/iu.test(query)
       ? "event"
       : /задач|task|დავალებ/iu.test(query)
         ? "task"
-        : "reminder";
+        : (model?.kind ?? "reminder");
   let title = query.replace(
     /^(?:пожалуйста[, ]+)?(?:просто\s+)?(?:напомни(?:\s+мне)?|remind me|შემახსენე)[,\s]+/iu,
     "",
@@ -150,12 +150,14 @@ export async function interpretReminder(
     );
   const parsed = reminderDraft.safeParse({
     kind,
-    title: title
-      .replace(/\s{2,}/g, " ")
-      .trim()
-      .slice(0, 240),
-    date,
-    time: clock,
+    title:
+      model?.title ||
+      title
+        .replace(/\s{2,}/g, " ")
+        .trim()
+        .slice(0, 240),
+    date: date ?? model?.date ?? null,
+    time: clock ?? model?.time ?? null,
   });
   return parsed.success ? parsed.data : null;
 }
