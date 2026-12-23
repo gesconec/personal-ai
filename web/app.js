@@ -299,7 +299,7 @@ function describe(r) {
       : m.kind === "assistant"
         ? "Ответ ассистента"
         : "",
-    r.private ? "Вне поиска ИИ" : "",
+    r.private && m.kind !== "finance" ? "Вне поиска ИИ" : "",
     !r.active ? "Предыдущая версия" : "",
     !m.date && date(r.created),
   ]
@@ -554,6 +554,7 @@ function finances(list) {
     btn("wallets", "Счета", "wallet") +
     btn("entry:transfer", "Перевод", "arrow-right") +
     btn("entry:plan", "Платёж", "calendar-plus") +
+    btn("financeSettings", "Настройки", "settings-2") +
     "</div>";
   const strip = balances.length
     ? '<div class="accountstrip">' +
@@ -601,6 +602,20 @@ function finances(list) {
           ? "Нет операций по этому фильтру."
           : empty("finance")) +
         "</div>")
+  );
+}
+function financeSettings() {
+  const enabled = accounts.book.assistantAccess === true;
+  popup(
+    "Настройки финансов",
+    '<form id="finance-settings" class="stack">' +
+      check(
+        "Разрешить ассистенту читать финансовые данные",
+        "assistantAccess",
+        enabled,
+      ) +
+      '<p class="soft">При включении на финансовые вопросы на сайте и в Telegram ассистент сможет отвечать по вашим операциям, категориям, остаткам и плановым платежам. Для ответа выбранные данные передаются DeepSeek.</p>' +
+      '<button class="primary">Сохранить</button></form>',
   );
 }
 function categories(flow) {
@@ -1066,7 +1081,6 @@ async function financeEditor(r, vehicle, mode = "out", preset = {}) {
  ${field("Через месяцев", "intervalMonths", a.intervalMonths, "number", 'min="1" max="600"')}
  ${field("Через км", "intervalKm", a.intervalKm, "number", 'min="1" max="9999999"')}</div></div>
  <label>Комментарий<textarea name="body" maxlength="10000" rows="2" placeholder="Детали операции">${esc(r?.body)}</textarea></label>
- ${check("Личная запись, скрыть от ИИ", "private", r ? r.private : true)}
  <button class="primary">Сохранить</button></form>`,
   );
   const fields = $("#edit").elements;
@@ -1089,7 +1103,7 @@ async function financeEditor(r, vehicle, mode = "out", preset = {}) {
     $("#hint").textContent =
       names.length < 2
         ? "Для перевода добавьте два счёта в одной валюте в разделе «Счета» или выберите другую валюту."
-        : "Перевод меняет только остатки по счетам и скрыт от ИИ.";
+        : "Перевод меняет остатки по счетам. В доходы и расходы он не входит.";
   }
   function sync() {
     const kind = fields.direction.value,
@@ -1099,7 +1113,6 @@ async function financeEditor(r, vehicle, mode = "out", preset = {}) {
     toggle("#interval", service);
     toggle("#move", move);
     toggle("#regular", !move);
-    fields.private.closest("label").hidden = move;
     fields.vehicle.required = service;
     fields.mileage.disabled = fields.vehicle.disabled || !fields.vehicle.value;
     fields.mileage.required = service && !!fields.intervalKm.value;
@@ -1641,6 +1654,8 @@ async function act(action) {
       });
     case "wallets":
       return wallets(key);
+    case "financeSettings":
+      return financeSettings();
     case "categories":
       return categories(key);
     case "removeCategory": {
@@ -1900,6 +1915,15 @@ async function submit(form) {
   if (form.photoLoading) throw Error("Дождитесь подготовки изображения.");
   if (form.querySelector(".choice-form")) await directory.commit(form);
   const data = Object.fromEntries(new FormData(form));
+  if (form.id === "finance-settings") {
+    await updateBook({ assistantAccess: data.assistantAccess === "on" });
+    modal.close();
+    return notify(
+      data.assistantAccess
+        ? "Доступ ассистента включён"
+        : "Доступ ассистента выключен",
+    );
+  }
   if (form.id === "category") {
     const flow = form.dataset.flow,
       label = data.label.trim(),
@@ -1998,7 +2022,7 @@ async function submit(form) {
       ...data,
     };
     body.private =
-      body.kind === "card" || data.direction === "transfer" || !!data.private;
+      body.kind === "card" || body.kind === "finance" || !!data.private;
     if (body.kind === "card") body.image = form.photo;
     if (old?.private && !body.private) {
       if (!confirm("Разрешить передачу этой записи ИИ?")) return;
@@ -2114,7 +2138,10 @@ document.addEventListener("input", (e) => {
     library.state().query = e.target.value;
     refreshResults();
   }
-  if (modal.open && e.target.closest("#edit,#wallet,#category"))
+  if (
+    modal.open &&
+    e.target.closest("#edit,#wallet,#category,#finance-settings")
+  )
     modal.dataset.dirty = "true";
   if (e.target.id === "filter")
     for (const row of document.querySelectorAll("main .record"))

@@ -307,11 +307,10 @@ export class Memory {
     const id = String(job.id);
     try {
       const [m] = await this.rows(
-        "SELECT body,active FROM messages WHERE id=? AND private=0",
+        "SELECT body,active FROM messages WHERE id=? AND private=0 AND coalesce(json_extract(meta,'$.kind'),'')<>'finance'",
         id,
       );
-      if (!m) return true;
-      if (!m.active) {
+      if (!m?.active) {
         await this.rows(
           "UPDATE jobs SET state='done',lease=NULL WHERE id=? AND lease=?",
           id,
@@ -433,7 +432,7 @@ export class Memory {
     if (route === "none" || secret(query))
       return { route: "none", sources: [], partial };
     const scope =
-      "m.active=1 AND m.private=0 AND m.created>=? AND m.created<?" +
+      "m.active=1 AND m.private=0 AND coalesce(json_extract(m.meta,'$.kind'),'')<>'finance' AND m.created>=? AND m.created<?" +
       (this.web ? " AND m.external_id NOT LIKE 'smoke-e5-%'" : "");
     const range = [
       filters.from ? new Date(filters.from).toISOString() : "",

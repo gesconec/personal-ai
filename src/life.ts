@@ -1,6 +1,13 @@
 import { z } from "zod";
 import { photoDigest } from "./card.js";
-import { filters, garage, ledger, saveBook } from "./ledger.js";
+import {
+  asksFinance,
+  filters,
+  financialContext,
+  garage,
+  ledger,
+  saveBook,
+} from "./ledger.js";
 import {
   Memory,
   Failure,
@@ -102,6 +109,7 @@ export interface Dialogue {
     history: Row[];
     evidence: Row[];
     personal: boolean;
+    finances?: NonNullable<Awaited<ReturnType<typeof financialContext>>>;
   }): Promise<{ answer: string; ids: string[] }>;
 }
 async function talk(m: Memory, input: unknown, respond?: Dialogue) {
@@ -130,17 +138,20 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     style: "Отвечай кратко и дружелюбно.",
     language: "Русский",
   };
-  const history = await m.rows(
-    "SELECT substr(body,1,1000) AS body FROM messages WHERE active=1 AND private=0 AND json_extract(meta,'$.thread')=? AND json_extract(meta,'$.kind')='user' AND external_id<>? ORDER BY rowid DESC LIMIT 3",
-    thread,
-    ext,
-  );
+  const financeQuestion = asksFinance(query);
+  const history = financeQuestion
+    ? []
+    : await m.rows(
+        "SELECT substr(body,1,1000) AS body FROM messages WHERE active=1 AND private=0 AND json_extract(meta,'$.thread')=? AND json_extract(meta,'$.kind')='user' AND external_id<>? ORDER BY rowid DESC LIMIT 3",
+        thread,
+        ext,
+      );
   const question =
     /[?？]|^(?:სად|ვინ|როდის|რა|რომელი|რატომ|რამდენი|როგორ|მითხარი|შემახსენე|где|кто|когда|как|сколько|почему|расскажи|напомни|which|what|how|where|who|when|why)(?!\p{L})|^како[йеяюи]/iu.test(
       query,
     );
   const user = await m.save(
-    { key: ext, body: query, private: question },
+    { key: ext, body: query, private: question || financeQuestion },
     null,
     JSON.stringify({ thread, kind: "user" }),
   );
@@ -163,10 +174,29 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       null,
       JSON.stringify({ thread, kind: "assistant", parent: user.id, refs: [] }),
     );
-  const search = await m.search({ query });
-  const evidence = search.sources.filter((s) => s.id !== user.id);
   const localized = (ru: string, en: string, ka: string) =>
     prefs.language === "ქართული" ? ka : prefs.language === "English" ? en : ru;
+  const finances = financeQuestion
+    ? await financialContext(m, query, "zone" in prefs ? prefs.zone : "UTC")
+    : null;
+  if (financeQuestion && !finances)
+    return m.save(
+      {
+        key: ext + ".reply",
+        body: localized(
+          "Чтобы я мог ответить по вашим операциям, включите «Доступ ассистента» в разделе «Финансы» → «Настройки».",
+          "To let me answer from your records, enable assistant access under Finances → Settings.",
+          "თქვენს ოპერაციებზე პასუხისთვის ჩართეთ ასისტენტის წვდომა ფინანსების პარამეტრებში.",
+        ),
+        private: true,
+      },
+      null,
+      JSON.stringify({ thread, kind: "assistant", parent: user.id, refs: [] }),
+    );
+  const search = financeQuestion
+    ? { route: "none", sources: [] }
+    : await m.search({ query });
+  const evidence = search.sources.filter((s) => s.id !== user.id);
   let answer = localized(
     "Сообщение сохранено. Ассистент временно недоступен.",
     "Message saved. The assistant is temporarily unavailable.",
@@ -186,12 +216,13 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         history: history.reverse(),
         evidence,
         personal: search.route !== "none",
+        ...(finances ? { finances } : {}),
       });
       const selected = evidence.filter((s) =>
         result.ids.includes(String(s.id)),
       );
       const active = await m.rows(
-        "SELECT id FROM messages WHERE active=1 AND private=0 AND id IN(SELECT value FROM json_each(?))",
+        "SELECT id FROM messages WHERE active=1 AND private=0 AND coalesce(json_extract(meta,'$.kind'),'')<>'finance' AND id IN(SELECT value FROM json_each(?))",
         JSON.stringify(selected.map((r) => r.id)),
       );
       refs = active.map((r) => String(r.id));
@@ -230,6 +261,28 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         "ქვემოთ მოცემულია მსგავსი ჩანაწერები. პასუხი გადამოწმებული არ არის.",
       );
     refs = evidence.slice(0, 3).map((r) => String(r.id));
+  }
+  if (offline && finances && finances.totals.length) {
+    answer +=
+      "\n\n" +
+      localized(
+        "Сводка из «Финансов»",
+        "Figures from Finances",
+        "ფინანსების მიმოხილვა",
+      ) +
+      "\n" +
+      finances.totals
+        .slice(0, 12)
+        .map(
+          (t) =>
+            `• ${t.period === "all" ? localized("Всё время", "All time", "ყველა დრო") : t.period} · ${t.currency} · ` +
+            localized(
+              `Доходы ${t.income}, расходы ${t.spent}`,
+              `Income ${t.income}, expenses ${t.spent}`,
+              `შემოსავალი ${t.income}, ხარჯი ${t.spent}`,
+            ),
+        )
+        .join("\n");
   }
   return m.save(
     { key: ext + ".reply", body: answer, private: true },
@@ -394,7 +447,7 @@ export async function life(
       const [row] = await m.rows(
         "SELECT id FROM messages WHERE " +
           project +
-          " AND active=1 AND private=0 AND id=?",
+          " AND active=1 AND private=0 AND coalesce(json_extract(meta,'$.kind'),'')<>'finance' AND id=?",
         id,
       );
       if (!row) throw new Failure(404);
@@ -515,7 +568,11 @@ export async function life(
       }
       if (photo) stored = JSON.stringify({ ...meta, photo });
       return m.save(
-        { key: "item." + key, body, private: hidden || meta.kind === "card" },
+        {
+          key: "item." + key,
+          body,
+          private: hidden || meta.kind === "card" || meta.kind === "finance",
+        },
         revision ?? null,
         stored,
         share,

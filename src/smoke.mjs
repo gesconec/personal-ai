@@ -117,6 +117,21 @@ try {
   );
   assert.equal(after.cars[0].maintenance[0].dueDate, "2026-02-28");
   assert.equal(after.totals[0].spent, 1234);
+  const askFinances = async () => {
+    const reply = await call("life/talk", {
+      key: crypto.randomUUID(),
+      thread: crypto.randomUUID(),
+      query: "Какие расходы за всё время?",
+    });
+    return (await call("life/versions", { id: reply.id }))[0].body;
+  };
+  assert.match(await askFinances(), /Доступ ассистента/);
+  await call("life/book", {
+    key: crypto.randomUUID(),
+    version: after.bookVersion,
+    value: { ...after.book, assistantAccess: true },
+  });
+  assert.match(await askFinances(), /расходы 12\.34/);
   await call("life/delete", { id: free.id });
   await call("life/delete", { id: expense.id });
   await call("life/delete", { id: car.id });

@@ -6,6 +6,113 @@ import { Memory, DailyLimit } from "./memory.js";
 import { handle } from "./worker.js";
 import { backup, restore } from "./backup.js";
 import { telegram } from "./telegram.js";
+import { type Dialogue } from "./life.js";
+
+test("financial assistant access is opt-in and revocable without putting entries into memory search", async () => {
+  const received: Parameters<Dialogue>[0][] = [];
+  const memory = new Memory(
+    new Local(),
+    {
+      respond: async (input) => {
+        received.push(input);
+        return { answer: "Тестовый ответ", ids: [] };
+      },
+    },
+    () => Date.UTC(2026, 11, 5),
+  );
+  const { post } = client(memory);
+  const book = await post("life/garage");
+  const transaction = {
+    kind: "finance",
+    private: false,
+    body: "Покупка синтетического маяка",
+    currency: "GEL",
+    minor: -4999,
+    date: "2026-11-21",
+    folder: "Покупки",
+    wallet: "Карта",
+  };
+  const legacy = await memory.save(
+    { key: "legacy.finance", body: transaction.body },
+    null,
+    JSON.stringify({ ...transaction, minor: -1 }),
+  );
+  const saved = await post("life/save", { ...transaction, key: id() });
+  assert.equal(saved.private, 1);
+  await post("life/save", {
+    ...transaction,
+    key: id(),
+    currency: "USD",
+    minor: 2600,
+  });
+  await post("life/save", {
+    ...transaction,
+    key: id(),
+    minor: -32000,
+    scheduled: true,
+  });
+  await post("life/save", {
+    ...transaction,
+    key: id(),
+    date: "2026-12-01",
+    minor: -9999,
+  });
+  const thread = id();
+  const ask = async (query: string) => {
+    const reply = await post("life/talk", { thread, key: id(), query });
+    return (await post("life/versions", { id: reply.id }))[0].body;
+  };
+  assert.match(
+    await ask("Какие у меня расходы за ноябрь?"),
+    /Доступ ассистента/,
+  );
+  assert.equal(received.length, 0);
+  const enabled = await post("life/book", {
+    key: id(),
+    version: book.bookVersion,
+    value: { ...book.book, assistantAccess: true },
+  });
+  await ask("Какие у меня расходы за ноябрь?");
+  const snapshot = received[0].finances;
+  assert.ok(snapshot);
+  assert.deepEqual(snapshot.totals, [
+    {
+      period: "2026-11",
+      currency: "GEL",
+      income: "0.00",
+      spent: "50.00",
+      net: "-50.00",
+    },
+    {
+      period: "2026-11",
+      currency: "USD",
+      income: "26.00",
+      spent: "0.00",
+      net: "26.00",
+    },
+  ]);
+  assert.equal(snapshot.payments[0].amount, "320.00");
+  assert.equal(snapshot.recent.length, 3);
+  assert.deepEqual(received[0].evidence, []);
+  await ask("Что такое фотосинтез?");
+  assert.equal(received[1].finances, undefined);
+  assert.equal(
+    (
+      await post("memory/search", {
+        query: "Покупка синтетического маяка",
+        mode: "lexical",
+      })
+    ).sources.some((s: { id: string }) => s.id === legacy.id),
+    false,
+  );
+  await post("life/book", {
+    key: id(),
+    version: enabled.id,
+    value: { ...book.book, assistantAccess: false },
+  });
+  assert.match(await ask("Сколько у меня на карте?"), /Доступ ассистента/);
+  assert.equal(received.length, 2);
+});
 
 test("Telegram accepts only authenticated owner DMs and records one reply on redelivery", async () => {
   const memory = new Memory(new Local(), {

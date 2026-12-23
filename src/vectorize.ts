@@ -10,13 +10,18 @@ export interface Index {
 }
 export async function sync(m: Memory, index: Index) {
   const queue = await m.rows(
-    "SELECT q.id,q.pos,q.revision,c.vector,c.profile FROM vector_queue q LEFT JOIN chunks c USING(id,pos) WHERE q.owner_id='local' ORDER BY q.rowid LIMIT 32",
+    "SELECT q.id,q.pos,q.revision,c.vector,c.profile,coalesce(json_extract(m.meta,'$.kind'),'') AS kind FROM vector_queue q LEFT JOIN chunks c USING(id,pos) LEFT JOIN messages m ON m.id=q.id WHERE q.owner_id='local' ORDER BY q.rowid LIMIT 32",
   );
   const add: Entry[] = [],
     del: string[] = [];
   for (const item of queue) {
     const id = item.id + ":" + item.pos;
-    if (!item.vector || item.profile !== m.ai.profile) del.push(id);
+    if (
+      item.kind === "finance" ||
+      !item.vector ||
+      item.profile !== m.ai.profile
+    )
+      del.push(id);
     else {
       const values = unit(JSON.parse(String(item.vector)));
       if (values.length !== 1024) throw Error("invalid dimension");
@@ -46,7 +51,7 @@ export async function nearest(m: Memory, index: Index, q: number[]) {
   }
   if (!scores.size) return scores;
   const active = await m.rows(
-    "SELECT id FROM messages WHERE owner_id='local' AND private=0 AND active=1 AND id IN(SELECT value FROM json_each(?))" +
+    "SELECT id FROM messages WHERE owner_id='local' AND private=0 AND active=1 AND coalesce(json_extract(meta,'$.kind'),'')<>'finance' AND id IN(SELECT value FROM json_each(?))" +
       (m.web ? " AND external_id NOT LIKE 'smoke-e5-%'" : ""),
     JSON.stringify([...scores.keys()]),
   );

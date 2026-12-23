@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type Memory, uuid, Failure } from "./memory.js";
+import { type Memory, uuid, Failure, secret } from "./memory.js";
 
 const accountName = z.string().trim().min(1).max(64);
 const currencyCode = z.string().regex(/^[A-Z]{3}$/);
@@ -25,6 +25,7 @@ const bookSchema = z
   .strictObject({
     out: labels,
     in: labels,
+    assistantAccess: z.boolean().optional(),
     openings: z
       .array(
         z.strictObject({
@@ -104,6 +105,171 @@ const category =
 const posted = " AND coalesce(json_extract(meta,'$.scheduled'),0)=0";
 const cashflow =
   posted + " AND " + destination + " IS NULL AND " + amount + "<>0";
+
+export function asksFinance(query: string) {
+  if (
+    /^(?:что такое|объясни (?:термин|понятие)|what is (?:a |an )?|define\b|რა არის )/iu.test(
+      query,
+    )
+  )
+    return false;
+  return /финанс|расход|доход|трат(?:ы|ам|ил|ит|ишь)|остат(?:ок|к)|баланс|бюджет|плат[её]ж|сколько (?:у меня )?(?:денег|на сч[её]те|на карте|на картах|в кошельке|на руках)|сколько у меня осталось|сколько .{0,15}(?:заработа|ушло|стоила)|движение денег|\b(?:finances?|expenses?|spend|spent|spending|income|earnings|balances?|payments?|budget|ledger)\b|ფინანს|ხარჯ|დავხარჯ|შემოსავალ|ნაშთ|ბალანს|გადასახად|ბიუჯეტ/iu.test(
+    query,
+  );
+}
+
+const monthNames = [
+  "январ|january|იანვარ",
+  "феврал|february|თებერვალ",
+  "март|march|მარტ",
+  "апрел|april|აპრილ",
+  "ма[йяе]|\\bmay\\b|მაის",
+  "июн|june|ივნის",
+  "июл|july|ივლის",
+  "август|august|აგვისტ",
+  "сентябр|september|სექტემბერ",
+  "октябр|october|ოქტომბერ",
+  "ноябр|november|ნოემბერ",
+  "декабр|december|დეკემბერ",
+];
+
+function financialPeriod(query: string, today: string) {
+  const explicit = query.match(
+    /\b\d{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?\b/g,
+  );
+  if (explicit?.length) return [...new Set(explicit)].slice(0, 4);
+  if (/за вс[её] время|all.time|ყველა დრო/iu.test(query)) return [];
+  const year = query.match(/\b(?:19|20)\d\d\b/)?.[0];
+  const months = monthNames.flatMap((name, index) =>
+    new RegExp("(?:^|[^\\p{L}])(?:" + name + ")", "iu").test(query)
+      ? [String(index + 1).padStart(2, "0")]
+      : [],
+  );
+  if (months.length)
+    return months.slice(0, 4).map((month) => {
+      const recentYear =
+        Number(today.slice(0, 4)) - Number(month > today.slice(5, 7));
+      return (year ?? String(recentYear)) + "-" + month;
+    });
+  if (year) return [year];
+  if (/сегодня|\btoday\b|დღეს/iu.test(query)) return [today];
+  const previous = new Date(today + "T12:00:00Z");
+  if (/вчера|\byesterday\b|გუშინ/iu.test(query)) {
+    previous.setUTCDate(previous.getUTCDate() - 1);
+    return [previous.toISOString().slice(0, 10)];
+  }
+  if (/прошл[ыо].{0,8}месяц|last month|გასულ თვე/iu.test(query)) {
+    previous.setUTCDate(0);
+    const last = previous.toISOString().slice(0, 7);
+    return /сравни|compare|შეადარ/iu.test(query)
+      ? [last, today.slice(0, 7)]
+      : [last];
+  }
+  return [today.slice(0, 7)];
+}
+
+export async function financialContext(m: Memory, query: string, zone: string) {
+  const [config] = await m.rows(bookQuery);
+  if (
+    !config ||
+    !bookSchema.parse(JSON.parse(String(config.body))).assistantAccess
+  )
+    return null;
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(
+    m.now(),
+  );
+  const { bookVersion, balances, payments } = await garage(m);
+  if (bookVersion !== config.id) return null;
+
+  const periods = financialPeriod(query, today);
+  const args = periods.map((period) => period + "%");
+  const scope =
+    transactions +
+    (periods.length
+      ? " AND (" + periods.map(() => day + " LIKE ?").join(" OR ") + ")"
+      : "");
+  const periodColumn = periods.length
+    ? `CASE ${periods.map(() => `WHEN ${day} LIKE ? THEN ?`).join(" ")} END`
+    : "'all'";
+  const groupArgs = periods.flatMap((period) => [period + "%", period]);
+  const sums = `sum(max(${amount},0)) AS income,-sum(min(${amount},0)) AS spent`;
+  const [totals, categories, accounts, recent] = await m.store.batch([
+    [
+      `SELECT ${periodColumn} AS period,${currency} AS currency,${sums} ${scope} ${cashflow} GROUP BY 1,2 ORDER BY 1,2`,
+      ...groupArgs,
+      ...args,
+    ],
+    [
+      `SELECT ${periodColumn} AS period,${currency} AS currency,${category} AS category,${sums} ${scope} ${cashflow} GROUP BY 1,2,3 ORDER BY spent DESC,income DESC LIMIT 81`,
+      ...groupArgs,
+      ...args,
+    ],
+    [
+      `SELECT ${periodColumn} AS period,${currency} AS currency,${wallet} AS account,${sums} ${scope} ${cashflow} AND ${wallet} IS NOT NULL GROUP BY 1,2,3 ORDER BY spent DESC,income DESC LIMIT 81`,
+      ...groupArgs,
+      ...args,
+    ],
+    [
+      `SELECT ${day} AS date,${currency} AS currency,${amount} AS amount,${category} AS category,${wallet} AS account,${destination} AS transferTo,substr(body,1,240) AS note ${scope} ${posted} ORDER BY ${day} DESC,rowid DESC LIMIT 20`,
+      ...args,
+    ],
+  ]);
+  const [current] = await m.rows(bookQuery);
+  if (config.id !== current?.id) return null;
+  const money = (minor: unknown) => {
+    if (!Number.isSafeInteger(minor)) throw new Failure(422);
+    return (Number(minor) / 100).toFixed(2);
+  };
+  const safeText = (value: unknown) => {
+    if (value == null) return null;
+    return secret(String(value)) ? null : value;
+  };
+  const displayTotals = ({
+    income,
+    spent,
+    ...row
+  }: Record<string, unknown>) => ({
+    ...row,
+    period: row.period,
+    currency: row.currency,
+    income: money(income),
+    spent: money(spent),
+    net: money(Number(income) - Number(spent)),
+  });
+  return {
+    today,
+    periods,
+    totals: totals.map(displayTotals),
+    categoryTotals: categories
+      .slice(0, 80)
+      .map((row) =>
+        displayTotals({ ...row, category: safeText(row.category) }),
+      ),
+    accountTotals: accounts
+      .slice(0, 80)
+      .map((row) => displayTotals({ ...row, account: safeText(row.account) })),
+    breakdownTruncated: categories.length > 80 || accounts.length > 80,
+    balances: balances.slice(0, 80).map((b) => ({
+      account: safeText(b.name),
+      currency: b.currency,
+      balance: money(b.balance),
+    })),
+    payments: payments.slice(0, 20).map((p) => ({
+      date: p.date,
+      label: safeText(p.label),
+      currency: p.currency,
+      amount: money(-Number(p.minor)),
+    })),
+    recent: recent.map((r) => ({
+      ...r,
+      amount: money(r.amount),
+      note: safeText(r.note),
+      category: safeText(r.category),
+      account: safeText(r.account),
+      transferTo: safeText(r.transferTo),
+    })),
+  };
+}
 function nextDate(date: string, months: number) {
   const d = new Date(date + "T00:00:00Z"),
     original = d.getUTCDate();

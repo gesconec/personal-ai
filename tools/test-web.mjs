@@ -239,6 +239,16 @@ try {
   await click("#edit .primary");
   await visible('.account:has-text("225,75")');
   await visible('.balance h2:has-text("677,05")');
+  await act("financeSettings");
+  assert.equal(await one("#finance-settings input").isChecked(), false);
+  await one("#finance-settings input").check();
+  await click("#finance-settings .primary");
+  await page.waitForSelector("#finance-settings", { state: "hidden" });
+  await act("financeSettings");
+  assert.equal(await one("#finance-settings input").isChecked(), true);
+  await one("#finance-settings input").uncheck();
+  await click("#finance-settings .primary");
+  await page.waitForSelector("#finance-settings", { state: "hidden" });
   await act("entry:plan");
   await one("#edit [name=amount]").fill("25");
   await one("#edit [name=body]").fill("Интернет");
