@@ -704,8 +704,8 @@ test("Telegram transcribes owner voice messages and echoes the recognized text",
     TELEGRAM_BOT_TOKEN: "test-bot-token",
     AI: {
       run: async (model: string, inputs: Record<string, unknown>) => {
-        assert.equal(model, "@cf/openai/whisper");
-        assert.ok(Array.isArray(inputs.audio));
+        assert.equal(model, "@cf/openai/whisper-large-v3-turbo");
+        assert.equal(typeof inputs.audio, "string");
         return { text: "Какая столица Франции?" };
       },
     },

@@ -97,9 +97,14 @@ async function transcribeVoice(
     if (!file.ok) return null;
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (!bytes.length || bytes.length > VOICE_MAX_BYTES) return null;
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += 8192)
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
     const result = z.object({ text: z.string() }).safeParse(
-      await ai.run("@cf/openai/whisper", {
-        audio: Array.from(bytes),
+      await ai.run("@cf/openai/whisper-large-v3-turbo", {
+        audio: btoa(chunks.join("")),
+        condition_on_previous_text: false,
+        vad_filter: true,
       }),
     );
     return result.success ? result.data.text.trim() || null : null;
