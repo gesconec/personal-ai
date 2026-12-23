@@ -27,16 +27,37 @@ const translit =
   "a b v g d e zh z i y k l m n o p r s t u f h ts ch sh sch _ y _ e yu ya".split(
     " ",
   );
+function normalize(s: string) {
+  return s
+    .normalize("NFKC")
+    .toLowerCase()
+    .replaceAll("ё", "е")
+    .replace(/\p{Nd}/gu, (c) => {
+      let n = c.codePointAt(0)!;
+      let first = n;
+      while (/\p{Nd}/u.test(String.fromCodePoint(first - 1))) first--;
+      return String((n - first) % 10);
+    });
+}
 export function words(s: string) {
+  const text = normalize(s);
+  const extra: string[] = [];
+  for (const [, num] of text.matchAll(/\p{L}(\d+)/gu)) extra.push("@" + num);
+  for (const [, prefix, num] of text.matchAll(/(\p{L}+)\s*[-#№]?\s*(\d+)/gu)) {
+    extra.push("#" + num);
+    if (prefix.length >= 4) extra.push(":" + prefix.slice(0, 4) + num);
+  }
+  for (const num of text.match(/\d+/g) ?? []) extra.push("=" + num);
+  for (const run of text.match(
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]+/gu,
+  ) ?? []) {
+    const chars = [...run];
+    for (let i = 1; i < chars.length; i++) extra.push(chars[i - 1] + chars[i]);
+  }
   return [
+    ...new Set(extra),
     ...new Set(
-      (
-        s
-          .normalize("NFKC")
-          .toLowerCase()
-          .replaceAll("ё", "е")
-          .match(/[\p{L}\p{N}]+/gu) ?? []
-      )
+      (text.match(/[\p{L}\p{N}]+/gu) ?? [])
         .filter(
           (w) =>
             ![
@@ -52,6 +73,20 @@ export function words(s: string) {
               "мой",
               "меня",
               "где",
+              "the",
+              "where",
+              "are",
+              "is",
+              "my",
+              "a",
+              "an",
+              "to",
+              "of",
+              "in",
+              "for",
+              "do",
+              "did",
+              "was",
             ].includes(w),
         )
         .map((w) =>
@@ -74,9 +109,10 @@ export const candidates = z.strictObject({
 });
 export interface Provider {
   profile?: string;
-  embed?: (s: string) => Promise<number[]>;
+  embed?: (s: string, kind?: "query" | "passage") => Promise<number[]>;
   extract?: (s: string) => Promise<z.infer<typeof candidates>>;
   choose?: (q: string, rows: Row[]) => Promise<string[]>;
+  rerank?: (query: string, items: string[]) => Promise<number[]>;
 }
 export function unit(v: number[]) {
   const n = Math.hypot(...v);
@@ -148,6 +184,11 @@ export class Memory {
     ]);
     return { deleted: true };
   }
+  async reindex() {
+    await this.rows(
+      "UPDATE jobs SET state='pending',attempt=0,due=0,lease=NULL WHERE state!='running' AND id IN (SELECT id FROM messages WHERE active=1 AND private=0)",
+    );
+  }
   async work() {
     const lease = crypto.randomUUID(),
       now = this.now();
@@ -168,6 +209,20 @@ export class Memory {
       const body = String(m.body);
       const batch: Statement[] = [];
       const guard = " FROM jobs WHERE id=? AND lease=?";
+      batch.push(
+        [
+          "DELETE FROM terms WHERE id=? AND EXISTS(SELECT 1" + guard + ")",
+          id,
+          id,
+          lease,
+        ],
+        [
+          "INSERT OR IGNORE INTO terms SELECT jobs.owner_id,value,jobs.id FROM jobs,json_each(?) WHERE jobs.id=? AND lease=?",
+          JSON.stringify(words(body)),
+          id,
+          lease,
+        ],
+      );
       for (let i = 0; i < body.length; i += 1120) {
         const part = body.slice(i, i + 1200);
         const vec = this.ai.embed
@@ -262,7 +317,13 @@ export class Memory {
       );
       return { route, total: Number(row.total), partial, sources: [] };
     }
-    const keys = words(query).slice(0, 32);
+    const tokens = words(query);
+    const keys = [
+      ...new Set([
+        ...tokens,
+        ...tokens.filter((t) => t.startsWith("=")).map((t) => "@" + t.slice(1)),
+      ]),
+    ].slice(0, 32);
     const channels: Row[][] = [];
     if (route !== "semantic") {
       channels.push(
@@ -277,9 +338,9 @@ export class Memory {
       if (route !== "exact")
         channels.push(
           await this.rows(
-            "SELECT m.id,count(*) hits FROM terms t JOIN messages m USING(id) WHERE t.owner_id='local' AND term IN(SELECT value FROM json_each(?)) AND " +
+            "SELECT m.id,sum(CASE substr(term,1,1) WHEN ':' THEN 9 WHEN '#' THEN 3 WHEN '=' THEN 4 WHEN '@' THEN 2 ELSE 1 END) hits FROM terms t JOIN messages m USING(id) WHERE t.owner_id='local' AND term IN(SELECT value FROM json_each(?)) AND " +
               scope +
-              " GROUP BY m.id ORDER BY hits DESC,m.created DESC LIMIT 40",
+              " GROUP BY m.id ORDER BY hits DESC,m.created DESC,m.external_id LIMIT 40",
             JSON.stringify(keys),
             ...range,
           ),
@@ -288,7 +349,7 @@ export class Memory {
     if (["semantic", "mixed"].includes(route)) {
       try {
         if (!this.ai.embed || secret(query)) throw Error();
-        const q = unit(await this.ai.embed(query));
+        const q = unit(await this.ai.embed(query, "query"));
         const scores = new Map<string, number>();
         for (const c of await this.rows(
           "SELECT c.id,c.vector FROM chunks c JOIN messages m USING(id) WHERE c.profile=? AND c.vector IS NOT NULL AND " +
@@ -305,6 +366,7 @@ export class Memory {
               Math.max(scores.get(String(c.id)) ?? 0, score),
             );
         }
+        if (!scores.size) partial.push("empty_vector");
         channels.push(
           [...scores]
             .sort((a, b) => b[1] - a[1])
@@ -321,10 +383,23 @@ export class Memory {
       }
     }
     const rank = new Map<string, number>();
+    // A single shared word can be a function word in another language.
+    // Keep it for recall, but let semantic order decide between close matches.
     for (const channel of channels)
-      channel.forEach(({ id }, i) =>
-        rank.set(String(id), (rank.get(String(id)) ?? 0) + 1 / (61 + i)),
-      );
+      channel.forEach(({ id, hits }, i) => {
+        const weight =
+          route === "mixed" && channels[2]?.length && hits === 1 ? 0.005 : 1;
+        rank.set(String(id), (rank.get(String(id)) ?? 0) + weight / (61 + i));
+      });
+    if (route === "mixed") {
+      for (const row of channels[0]) rank.set(String(row.id), 1);
+      for (const row of channels[1]) {
+        const id = String(row.id);
+        const hits = Number(row.hits);
+        if (hits >= 2)
+          rank.set(id, (rank.get(id) ?? 0) + Math.min(hits, 20) * 0.003);
+      }
+    }
     const pool = [...rank]
       .sort((a, b) => b[1] - a[1])
       .slice(0, 30)
@@ -335,6 +410,32 @@ export class Memory {
       JSON.stringify(pool),
       ...range,
     );
+    if (
+      route === "mixed" &&
+      this.ai.rerank &&
+      !channels[0].length &&
+      !tokens.some((t) => t.startsWith("=")) &&
+      pool.length >= 2
+    ) {
+      const head = pool.slice(0, 4);
+      const items = head.map((id) => rows.find((r) => r.id === id));
+      if (items.every(Boolean)) {
+        try {
+          const scores = await this.ai.rerank(
+            query,
+            items.map((r) => String(r!.body)),
+          );
+          if (scores.length !== head.length || !scores.every(Number.isFinite))
+            throw Error();
+          const ordered = head
+            .map((id, i) => ({ id, score: scores[i] }))
+            .sort((a, b) => b.score - a.score);
+          pool.splice(0, head.length, ...ordered.map((x) => x.id));
+        } catch {
+          partial.push("rerank");
+        }
+      }
+    }
     const sources: Row[] = [];
     let left = budget;
     const seen = new Set<string>();
@@ -350,7 +451,11 @@ export class Memory {
       }
       sources.push(source);
       left -= size;
-      if (sources.length === 12) break;
+      if (
+        sources.length ===
+        (channels[2]?.length && !tokens.some((t) => t.startsWith("=")) ? 4 : 12)
+      )
+        break;
     }
     return {
       route,
@@ -375,9 +480,12 @@ export class Memory {
     return {
       ...result,
       sources,
-      answer: sources.length
-        ? sources.map((s) => "«" + s.body + "» [" + s.id + "]").join("\n")
-        : "Подтверждающих записей не найдено.",
+      answer:
+        sources.length && !result.partial.includes("llm")
+          ? sources.map((s) => "«" + s.body + "» [" + s.id + "]").join("\n")
+          : sources.length
+            ? "Найдены похожие записи. Ответ по ним не подтверждён."
+            : "Подтверждающих записей не найдено.",
     };
   }
 }

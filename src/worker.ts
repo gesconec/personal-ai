@@ -12,6 +12,7 @@ interface Prepared {
   bind(...args: unknown[]): Prepared;
 }
 interface Env {
+  AI?: { run(model: string, inputs: { text: string[] }): Promise<unknown> };
   DB: {
     prepare(sql: string): Prepared;
     batch(s: Prepared[]): Promise<{ results: Row[] }[]>;
@@ -77,6 +78,19 @@ export function deepseek(
         ).ids,
   };
 }
+export function cloudModel(ai: Env["AI"]): Provider {
+  if (!ai) return {};
+  const model = "@cf/baai/bge-m3";
+  return {
+    profile: model + "-v1",
+    embed: async (text) => {
+      const response = await ai.run(model, { text: [text] });
+      return z
+        .object({ data: z.array(z.array(z.number()).min(1)).length(1) })
+        .parse(response).data[0];
+    },
+  };
+}
 function engine(env: Env) {
   return new Memory(
     {
@@ -91,7 +105,7 @@ function engine(env: Env) {
           )
         ).map((x) => x.results),
     },
-    deepseek(env),
+    { ...deepseek(env), ...cloudModel(env.AI) },
   );
 }
 async function authorize(header: string, key?: string) {

@@ -8,3 +8,4 @@ dist/
 *.key
 data/
 *.log
+login.ps1

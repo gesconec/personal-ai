@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { Local } from "./local.js";
 import { Memory } from "./memory.js";
+import { localModel } from "./e5.js";
 import { backup, restore } from "./backup.js";
 const [cmd, arg, path] = process.argv.slice(2);
 const file = process.env.MEMORY_DB ?? "memory.sqlite";
@@ -8,13 +9,16 @@ async function run() {
   if ((cmd === "restore" || cmd === "backup") && !existsSync(file))
     throw Error();
   const db = new Local(file),
-    m = new Memory(db);
+    m = new Memory(db, localModel());
   const key = Buffer.from(process.env.BACKUP_KEY ?? "", "hex");
   switch (cmd) {
     case "save":
       return m.save({ key: crypto.randomUUID(), body: arg });
     case "search":
       return m.search({ query: arg });
+    case "reindex":
+      await m.reindex();
+      return "queued";
     case "replay":
       return m.rows(
         "UPDATE jobs SET state='pending',attempt=0,due=0 WHERE id=? AND state='dead' RETURNING id",
@@ -34,9 +38,9 @@ async function run() {
       return "ok";
     case "restore":
       if (!path || existsSync(path)) throw Error();
-      return restore(new Local(path), readFileSync(arg), key, db);
+      return restore(new Local(path), readFileSync(arg), key, db, m.ai);
     default:
-      return "save TEXT | work | status | replay UUID | search QUERY | remove UUID | backup FILE | restore FILE NEW.sqlite";
+      return "save TEXT | work | reindex | status | replay UUID | search QUERY | remove UUID | backup FILE | restore FILE NEW.sqlite";
   }
 }
 run()
