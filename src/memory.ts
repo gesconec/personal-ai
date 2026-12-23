@@ -102,6 +102,45 @@ export function words(s: string) {
     ),
   ];
 }
+const personalReference =
+  /(?:^|[^\p{L}\p{M}])(?:мо[йяёеихю]|моего|моему|моей|моём|моем|моим|меня|наш[аеиу]?|наших|my|mine|our|ours|mío|mía|mi|mis|mein(?:e[rmns]?)?|meinen|unser(?:e[rmns]?)?|mon|ma|mes|nos|meu|minha)(?=$|[^\p{L}\p{M}])|私の|僕の|我的|\b(?:previous|last)\s+(?:conversation|note|message)\b/iu;
+const generalRequest =
+  /^(?:(?:объясни|переведи|напиши|сколько будет|what is|explain|translate|write|how many|explica|écris|erkläre|o que é|اشرح)(?=$|[^\p{L}\p{M}])|[^。！？]{1,80}(?:説明して|翻訳して)[。！？]?$)/iu;
+function usesMemory(query: string) {
+  return personalReference.test(query) || !generalRequest.test(query);
+}
+function fittingExcerpt(source: Row, keys: string[], limit: number) {
+  const body = String(source.body);
+  const length = Math.floor(
+    (limit - byteSize({ ...source, body: "", offset: body.length })) / 4,
+  );
+  if (length < 20) return undefined;
+  const chars = [...body];
+  const query = new Set(keys);
+  let best: Row | undefined;
+  let bestHits = 0;
+  let offset = 0;
+  const stride = Math.max(1, Math.floor(length / 2));
+  for (let i = 0; i < chars.length; i += stride) {
+    const excerpt = chars.slice(i, i + length).join("");
+    const hits = words(excerpt).reduce(
+      (sum, word) => sum + Number(query.has(word)),
+      0,
+    );
+    if (hits > bestHits) {
+      const candidate = { ...source, body: excerpt, offset };
+      if (byteSize(candidate) <= limit) {
+        best = candidate;
+        bestHits = hits;
+      }
+    }
+    offset += chars.slice(i, i + stride).join("").length;
+  }
+  return best;
+}
+function byteSize(row: Row) {
+  return new TextEncoder().encode(JSON.stringify(row)).length + 1;
+}
 export const candidates = z.strictObject({
   facts: z
     .array(
@@ -321,13 +360,7 @@ export class Memory {
   }> {
     const { query, mode, budget, filters } = search.parse(input);
     const route =
-      mode === "auto"
-        ? /^(объясни|переведи|напиши|сколько будет|what is)(?:\s|$)/iu.test(
-            query,
-          ) && !/мо[яйие]|меня/i.test(query)
-          ? "none"
-          : "mixed"
-        : mode;
+      mode === "auto" ? (usesMemory(query) ? "mixed" : "none") : mode;
     const partial: string[] = [];
     let vectorBackend: string | undefined;
     if (route === "none" || secret(query))
@@ -483,14 +516,15 @@ export class Memory {
       const row = rows.find((r) => r.id === id);
       if (!row || seen.has(String(row.body))) continue;
       seen.add(String(row.body));
-      const source = { ...row, url: "/v1/memory/sources/" + id };
-      const size = new TextEncoder().encode(JSON.stringify(source)).length + 1;
-      if (size > left) {
+      const full = { ...row, url: "/v1/memory/sources/" + id };
+      const source =
+        byteSize(full) <= left ? full : fittingExcerpt(full, keys, left);
+      if (!source) {
         partial.push("budget");
         continue;
       }
       sources.push(source);
-      left -= size;
+      left -= byteSize(source);
       if (
         sources.length ===
         (channels[2]?.length && !tokens.some((t) => t.startsWith("=")) ? 4 : 12)
@@ -513,7 +547,15 @@ export class Memory {
     if (sources.length && this.ai.choose) {
       try {
         const ids = await this.ai.choose(request.query, sources);
-        sources = sources.filter((s) => ids.includes(String(s.id)));
+        const selected = sources.filter((s) => ids.includes(String(s.id)));
+        if (selected.length) {
+          const active = await this.rows(
+            "SELECT id FROM messages WHERE owner_id='local' AND active=1 AND private=0 AND id IN (SELECT value FROM json_each(?))",
+            JSON.stringify(selected.map((s) => s.id)),
+          );
+          const valid = new Set(active.map((s) => s.id));
+          sources = selected.filter((s) => valid.has(s.id));
+        } else sources = [];
       } catch (error) {
         result.partial.push("llm");
         if (error instanceof ProviderStatus)

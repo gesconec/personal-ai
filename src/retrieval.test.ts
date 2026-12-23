@@ -5,6 +5,62 @@ import { Local } from "./local.js";
 import { cloudModel } from "./worker.js";
 import { sync, nearest, type Index } from "./vectorize.js";
 import { readFileSync } from "node:fs";
+test("a long original contributes its relevant excerpt within the budget", async () => {
+  const m = new Memory(new Local());
+  const body =
+    "Предыстория. ".repeat(600) + " Ящик Нептун-853 стоит на балконе.";
+  const { id } = await m.save({ key: "long", body });
+  const result = await m.search({
+    query: "Где ящик Нептун-853?",
+    mode: "lexical",
+    budget: 600,
+  });
+  const [source] = result.sources;
+  assert.equal(source?.id, id);
+  assert.match(String(source.body), /Нептун-853 стоит на балконе/);
+  assert.equal(
+    body.slice(
+      Number(source.offset),
+      Number(source.offset) + String(source.body).length,
+    ),
+    source.body,
+  );
+  assert.ok(new TextEncoder().encode(JSON.stringify(source)).length < 600);
+});
+test("a correction received during answer selection invalidates the old answer", async () => {
+  const m = new Memory(new Local());
+  const { id } = await m.save({
+    key: "first",
+    body: "Стенд Нептун стоит в холле.",
+  });
+  m.ai.choose = async () => {
+    await m.save(
+      { key: "second", body: "Стенд Нептун перенесли на балкон." },
+      String(id),
+    );
+    return [String(id)];
+  };
+  const result = await m.chat({ query: "Где Нептун?", mode: "lexical" });
+  assert.deepEqual(result.sources, []);
+  assert.ok("answer" in result && !String(result.answer).includes("в холле"));
+});
+test("automatic routing keeps personal English and Russian requests", async () => {
+  const m = new Memory(new Local());
+  for (const query of [
+    "What is my sensor model?",
+    "Напиши, где мои документы",
+    "Explain what happened to my delivery",
+  ]) {
+    assert.equal((await m.search({ query })).route, "mixed");
+  }
+  for (const query of [
+    "What is a solar eclipse?",
+    "Напиши стихи про маяк",
+    "Explain how tides work",
+  ]) {
+    assert.equal((await m.search({ query })).route, "none");
+  }
+});
 test("Vectorize backfill, retries, stale deletion and fallback", async () => {
   const db = new Local();
   let fail = true;
