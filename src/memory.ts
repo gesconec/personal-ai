@@ -9,6 +9,12 @@ export class Failure extends Error {
     super(String(code));
   }
 }
+export class DailyLimit extends Error {}
+export class ProviderStatus extends Error {
+  constructor(public status: number) {
+    super("provider");
+  }
+}
 export const uuid = z.uuid();
 export const secret = (s: string) =>
   /парол[ья]|password|bearer\s|sk-[\w-]{10}|api[_ -]?key|токен|private key/i.test(
@@ -252,7 +258,28 @@ export class Memory {
           lease,
         ]);
       if (this.ai.extract && !exact) {
-        const data = candidates.parse(await this.ai.extract(body));
+        const data = await this.ai
+          .extract(body)
+          .then((raw) => candidates.parse(raw))
+          .catch(async (error) => {
+            // Preserve search availability while the extraction is pending.
+            if (error instanceof DailyLimit) {
+              const tomorrow = (Math.floor(now / 86400000) + 1) * 86400000;
+              await this.store.batch([
+                ...batch,
+                [
+                  "UPDATE jobs SET state='pending',due=?,attempt=attempt-1,lease=NULL WHERE id=? AND lease=?",
+                  tomorrow,
+                  id,
+                  lease,
+                ],
+              ]);
+              return null;
+            }
+            await this.store.batch(batch);
+            throw error;
+          });
+        if (!data) return true;
         for (const f of data.facts) {
           if (!body.includes(f.quote) || !f.quote.includes(f.value))
             throw Error("invalid quote");
@@ -487,8 +514,15 @@ export class Memory {
       try {
         const ids = await this.ai.choose(request.query, sources);
         sources = sources.filter((s) => ids.includes(String(s.id)));
-      } catch {
+      } catch (error) {
         result.partial.push("llm");
+        if (error instanceof ProviderStatus)
+          result.partial.push("provider_http_" + error.status);
+        else if (error instanceof DailyLimit)
+          result.partial.push("daily_limit");
+        else if (error instanceof SyntaxError || error instanceof z.ZodError)
+          result.partial.push("provider_format");
+        else result.partial.push("provider_transport");
       }
     } else result.partial.push("llm");
     return {

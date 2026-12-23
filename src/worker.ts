@@ -2,6 +2,8 @@ import { z } from "zod";
 import { type Index, nearest, sync } from "./vectorize.js";
 import {
   Memory,
+  DailyLimit,
+  ProviderStatus,
   Failure,
   uuid,
   message,
@@ -21,16 +23,19 @@ interface Env {
   };
   OWNER_API_SECRET?: string;
   DEEPSEEK_MODEL?: string;
+  DEEPSEEK_DAILY_LIMIT?: string;
   DEEPSEEK_API_KEY?: string;
 }
 export function deepseek(
   env: Pick<Env, "DEEPSEEK_API_KEY" | "DEEPSEEK_MODEL">,
+  reserve?: () => Promise<void>,
 ): Provider {
   if (!env.DEEPSEEK_API_KEY || !env.DEEPSEEK_MODEL) return {};
   async function ask(task: string, data: unknown) {
+    await reserve?.();
     const res = await fetch("https://api.deepseek.com/chat/completions", {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(10000),
       headers: {
         authorization: "Bearer " + env.DEEPSEEK_API_KEY,
@@ -38,6 +43,7 @@ export function deepseek(
       },
       body: JSON.stringify({
         model: env.DEEPSEEK_MODEL,
+        thinking: { type: "disabled" },
         response_format: { type: "json_object" },
         max_tokens: 1200,
         messages: [
@@ -51,7 +57,7 @@ export function deepseek(
         ],
       }),
     });
-    if (!res.ok) throw Error("provider");
+    if (!res.ok) throw new ProviderStatus(res.status);
     const payload = z
       .object({
         choices: z
@@ -70,14 +76,19 @@ export function deepseek(
         ),
       ),
     choose: async (query, rows) =>
-      z
-        .strictObject({ ids: z.array(uuid).max(12) })
-        .parse(
-          await ask(
-            'Select only records directly supporting an answer as {"ids":[]}. Use empty list for insufficient evidence.',
-            { query, rows },
-          ),
-        ).ids,
+      z.strictObject({ ids: z.array(uuid).max(12) }).parse(
+        await ask(
+          'Select only records directly supporting an answer as {"ids":[]}. Use empty list for insufficient evidence.',
+          {
+            query,
+            rows: rows.map(({ id, body, created }) => ({
+              id,
+              body,
+              created,
+            })),
+          },
+        ),
+      ).ids,
   };
 }
 export function cloudModel(ai: Env["AI"]): Provider {
@@ -93,8 +104,17 @@ export function cloudModel(ai: Env["AI"]): Provider {
     },
   };
 }
+export async function reserveCall(m: Memory, limit: number) {
+  if (!Number.isSafeInteger(limit) || limit <= 0)
+    throw Error("provider disabled");
+  const rows = await m.rows(
+    "INSERT INTO provider_usage(owner_id,day,calls) VALUES('local',date('now'),1) ON CONFLICT(owner_id,day) DO UPDATE SET calls=calls+1 WHERE calls<? RETURNING calls",
+    limit,
+  );
+  if (!rows.length) throw new DailyLimit();
+}
 function engine(env: Env) {
-  return new Memory(
+  const m: Memory = new Memory(
     {
       batch: async (list) =>
         (
@@ -108,13 +128,14 @@ function engine(env: Env) {
         ).map((x) => x.results),
     },
     {
-      ...deepseek(env),
+      ...deepseek(env, () => reserveCall(m, Number(env.DEEPSEEK_DAILY_LIMIT))),
       ...cloudModel(env.AI),
       nearest: env.VECTORIZE
         ? (m, q) => nearest(m, env.VECTORIZE!, q)
         : undefined,
     },
   );
+  return m;
 }
 async function authorize(header: string, key?: string) {
   if (!key || key.length < 32) return false;

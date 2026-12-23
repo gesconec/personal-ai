@@ -4,7 +4,46 @@ import { randomBytes } from "node:crypto";
 import { Local } from "./local.js";
 import { Memory, unit } from "./memory.js";
 import { backup, restore } from "./backup.js";
-import { handle, deepseek } from "./worker.js";
+import { handle, deepseek, reserveCall } from "./worker.js";
+import { readFileSync } from "node:fs";
+test("DeepSeek budget limits requests and preserves vector indexing", async () => {
+  const db = new Local();
+  db.db.exec(readFileSync("migrations/0003.sql", "utf8"));
+  const m = new Memory(db);
+  const original = globalThis.fetch;
+  let calls = 0;
+  try {
+    globalThis.fetch = async (_, init) => {
+      calls++;
+      const request = JSON.parse(String(init?.body));
+      assert.equal(request.model, "deepseek-flash");
+      assert.equal(request.thinking.type, "disabled");
+      return Response.json({
+        choices: [{ message: { content: JSON.stringify({ ids: [] }) } }],
+      });
+    };
+    m.ai = {
+      ...deepseek(
+        { DEEPSEEK_API_KEY: "mock", DEEPSEEK_MODEL: "deepseek-flash" },
+        () => reserveCall(m, 1),
+      ),
+      profile: "test",
+      embed: async () => [1],
+    };
+    assert.deepEqual(await m.ai.choose!("question", []), []);
+    await m.save({ key: "limit", body: "Синтетическая запись" });
+    await m.work();
+    assert.equal((await m.rows("SELECT state FROM jobs"))[0].state, "pending");
+    assert.equal(
+      (await m.search({ query: "test", mode: "semantic" })).sources.length,
+      1,
+    );
+    assert.equal(await m.work(), false);
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
 const sample = { key: "test", body: "!Город: Орёл" };
 const memory = () => new Memory(new Local());
 test("restore cannot reactivate corrected facts", async () => {
