@@ -64,7 +64,7 @@ export async function restore(
   for (const r of messages) {
     await target.batch([
       [
-        "INSERT INTO messages SELECT 'local',?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM tombstones WHERE id=? OR external_id=?)",
+        "INSERT INTO messages(owner_id,id,external_id,body,created,private,revision,active,meta) SELECT 'local',?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM tombstones WHERE id=? OR external_id=?)",
         r.id,
         r.external_id,
         r.body,
@@ -72,16 +72,19 @@ export async function restore(
         r.private,
         r.revision,
         superseded.has(r.id) ? 0 : r.active,
+        r.meta ?? "{}",
         r.id,
         r.external_id,
       ],
       [
-        "INSERT INTO jobs(owner_id,id) SELECT owner_id,id FROM messages WHERE id=? AND private=0",
+        "INSERT INTO jobs(owner_id,id) SELECT owner_id,id FROM messages WHERE id=? AND private=0 AND active=1",
         r.id,
       ],
     ]);
   }
-  for (const r of await m.rows("SELECT id,body FROM messages WHERE private=0"))
+  for (const r of await m.rows(
+    "SELECT id,body FROM messages WHERE private=0 AND active=1",
+  ))
     await m.rows(
       "INSERT INTO terms SELECT 'local',value,? FROM json_each(?)",
       r.id,
@@ -116,5 +119,9 @@ export function decodeBackup(bytes: Buffer, key: Buffer) {
     tables.some((t, i) => t.length !== manifest.counts[i])
   )
     throw Error("bad manifest");
-  return { manifest, messages: tables[0], tombstones: tables[1] };
+  return {
+    manifest,
+    messages: tables[0].map((row): Row => ({ meta: "{}", ...row })),
+    tombstones: tables[1],
+  };
 }

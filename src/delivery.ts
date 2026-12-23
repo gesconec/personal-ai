@@ -7,11 +7,21 @@ const incomplete =
 
 export function asksForCompletedDelivery(query: string) {
   return (
-    orderContext.test(query) && completed.test(query) && !incomplete.test(query)
+    (orderContext.test(query) || /შეკვეთ|გზავნილ|ამანათ/u.test(query)) &&
+    completionWeight(query) > 0
   );
 }
 
 export function completionWeight(body: string) {
-  if (incomplete.test(body)) return -1;
-  return completed.test(body) ? 1 : 0;
+  if (
+    incomplete.test(body) ||
+    /გაუქმ|ველოდები|დაგეგმ|(?:^|[^\p{L}])(?:არ|ვერ|ჯერ არ)\s+(?:მიმიღია|მივიღე|ჩაბარდა|მოვიდა)/u.test(
+      body,
+    )
+  )
+    return -1;
+  return completed.test(body) ||
+    /მივიღე|მიღებულია|ჩაბარდა|მიტანილია|ჩამოვიდა/u.test(body)
+    ? 1
+    : 0;
 }

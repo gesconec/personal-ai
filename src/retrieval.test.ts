@@ -5,6 +5,34 @@ import { Local } from "./local.js";
 import { cloudModel } from "./worker.js";
 import { sync, nearest, type Index } from "./vectorize.js";
 import { readFileSync } from "node:fs";
+test("Russian, Georgian and English retrieval works before embedding and respects Georgian negation", async () => {
+  const m = new Memory(new Local());
+  const sister = await m.save({ key: "s", body: "ჩემი და ნინოა." });
+  await m.save({ key: "b", body: "ჩემი ძმა ლევანია." });
+  const named = await m.save({ key: "t", body: "თამარი ბათუმში ცხოვრობს." });
+  for (const query of [
+    "Как зовут мою сестру?",
+    "Who is my sister?",
+    "ვინ არის ჩემი და?",
+  ])
+    assert.equal((await m.search({ query })).sources[0]?.id, sister.id);
+  for (const query of ["Tamari", "Тамари"])
+    assert.equal((await m.search({ query })).sources[0]?.id, named.id);
+  assert.equal(
+    (await m.search({ query: "რა არის გრავიტაცია?" })).route,
+    "none",
+  );
+  assert.equal(
+    (await m.search({ query: "რა არის ჩემი მისამართი?" })).route,
+    "mixed",
+  );
+  const ok = await m.save({ key: "a", body: "Order 5538 arrived." });
+  await m.save({ key: "c", body: "შეკვეთა 5538 ჯერ არ მიმიღია." });
+  assert.equal(
+    (await m.search({ query: "მივიღე შეკვეთა 5538?" })).sources[0]?.id,
+    ok.id,
+  );
+});
 test("known delivery status breaks ties within the requested order", async () => {
   const m = new Memory(new Local(), {
     profile: "test",
@@ -131,6 +159,36 @@ test("Vectorize backfill, retries, stale deletion and fallback", async () => {
   await m.save({ key: "two", body: "второй" });
   await m.work();
   assert.equal((await sync(m, index)).upserts, 1);
+});
+test("recent SQL vectors fill a gap in a non-empty ANN result across languages", async () => {
+  const m = new Memory(new Local(), {
+    profile: "test",
+    embed: async (text) => (text === "Старый источник" ? [1, 1] : [1, 0]),
+  });
+  const old = await m.save({ key: "old", body: "Старый источник" });
+  const car = await m.save({ key: "new", body: "У меня автомобиль Лира" });
+  await m.save({ key: "hidden", body: "Закрыто", private: true });
+  while (await m.work()) {}
+  m.ai.nearest = async () => new Map([[String(old.id), 0.707]]);
+  for (const query of [
+    "რა მანქანა მყავს?",
+    "What car do I own?",
+    "Какая у меня машина?",
+  ]) {
+    const hits = await m.search({ query, mode: "semantic" });
+    assert.equal(hits.vectorBackend, "vectorize");
+    assert.deepEqual(
+      hits.sources.map((s) => s.id),
+      [car.id, old.id],
+    );
+  }
+  await m.remove(String(car.id));
+  assert.deepEqual(
+    (await m.search({ query: "my car", mode: "semantic" })).sources.map(
+      (s) => s.id,
+    ),
+    [old.id],
+  );
 });
 test("reranker can reorder candidates but cannot introduce new evidence", async () => {
   const m = new Memory(new Local(), {

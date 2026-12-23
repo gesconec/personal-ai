@@ -1,0 +1,402 @@
+import { z } from "zod";
+import {
+  Memory,
+  Failure,
+  DailyLimit,
+  secret,
+  uuid,
+  type Row,
+} from "./memory.js";
+
+const kinds = z.enum([
+  "memory",
+  "note",
+  "task",
+  "event",
+  "person",
+  "car",
+  "finance",
+  "card",
+  "document",
+  "goal",
+  "inbox",
+]);
+const view = z.enum([...kinds.options, "home", "chat", "history", "timeline"]);
+const settings = z.strictObject({
+  name: z.string().trim().min(1).max(40),
+  style: z.string().max(600),
+  language: z.string().max(40),
+  theme: z.enum(["light", "dark", "auto"]),
+  start: view,
+  order: z.array(view).max(20),
+  hidden: z.array(view).max(20),
+  widgets: z.array(kinds).max(15),
+  wide: z.array(kinds).max(15),
+  zone: z
+    .string()
+    .max(70)
+    .refine((zone) => {
+      try {
+        new Intl.DateTimeFormat("ru", { timeZone: zone });
+        return true;
+      } catch {
+        return false;
+      }
+    }),
+});
+const item = z.strictObject({
+  key: uuid,
+  revision: uuid.optional(),
+  body: z.string().trim().min(1).max(10000),
+  private: z.boolean(),
+  share: z.boolean().optional(),
+  kind: kinds,
+  folder: z.string().max(80).optional(),
+  date: z.iso.date().optional(),
+  time: z.iso.time().optional(),
+  done: z.boolean().optional(),
+  pinned: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  minor: z.number().int().min(-1e12).max(1e12).optional(),
+  currency: z
+    .string()
+    .regex(/^[A-Z]{3}$/)
+    .optional(),
+  mileage: z.number().int().min(0).max(99999999).optional(),
+  progress: z.number().int().min(0).max(100).optional(),
+});
+const project = "owner_id='local' AND external_id NOT LIKE 'smoke-e5-%'";
+const fields = "id,body,created,private,revision,active,meta";
+const format = (r: Row) => ({
+  ...r,
+  meta: { kind: "memory", ...JSON.parse(String(r.meta)) },
+});
+const currentSettings = async (m: Memory) =>
+  (
+    await m.rows(
+      "SELECT id,body FROM messages WHERE active=1 AND json_extract(meta,'$.kind')='settings' ORDER BY rowid DESC LIMIT 1",
+    )
+  )[0];
+const parseSettings = (r?: Row) =>
+  r ? settings.parse(JSON.parse(String(r.body))) : null;
+export interface Dialogue {
+  (input: {
+    query: string;
+    preferences: unknown;
+    history: Row[];
+    evidence: Row[];
+    personal: boolean;
+  }): Promise<{ answer: string; ids: string[] }>;
+}
+async function talk(m: Memory, input: unknown, respond?: Dialogue) {
+  const { thread, key, query } = z
+    .strictObject({
+      thread: uuid,
+      key: uuid,
+      query: z.string().trim().min(1).max(1000),
+    })
+    .parse(input);
+  if (secret(query)) throw new Failure(422);
+  const ext = "chat." + key;
+  const [prior] = await m.rows(
+    "SELECT id,body,meta FROM messages WHERE external_id=?",
+    ext,
+  );
+  if (prior && (prior.body !== query || format(prior).meta.thread !== thread))
+    throw new Failure(409);
+  const [done] = await m.rows(
+    "SELECT id FROM messages WHERE external_id=?",
+    ext + ".reply",
+  );
+  if (done) return done;
+  const prefs = parseSettings(await currentSettings(m)) ?? {
+    name: "Лира",
+    style: "Отвечай кратко и дружелюбно.",
+    language: "Русский",
+  };
+  const history = await m.rows(
+    "SELECT substr(body,1,1000) AS body FROM messages WHERE active=1 AND private=0 AND json_extract(meta,'$.thread')=? AND json_extract(meta,'$.kind')='user' AND external_id<>? ORDER BY rowid DESC LIMIT 3",
+    thread,
+    ext,
+  );
+  const question =
+    /[?？]|^(?:სად|ვინ|როდის|რა|რომელი|რატომ|რამდენი|როგორ|მითხარი|შემახსენე|где|кто|когда|как|сколько|почему|расскажи|напомни|which|what|how|where|who|when|why)(?!\p{L})|^како[йеяюи]/iu.test(
+      query,
+    );
+  const user = await m.save(
+    { key: ext, body: query, private: question },
+    null,
+    JSON.stringify({ thread, kind: "user" }),
+  );
+  const identity =
+    /^(?:როგორ გქვია|რა გქვია|ვინ ხარ|как тебя зовут|кто ты|какое у тебя имя|тво[её] имя|what(?:'s| is) your name|who are you)[?!. ]*$/iu.test(
+      query,
+    );
+  if (identity)
+    return m.save(
+      {
+        key: ext + ".reply",
+        body:
+          prefs.language === "ქართული"
+            ? "მე მქვია " + prefs.name + ". მე თქვენი პირადი ასისტენტი ვარ."
+            : prefs.language !== "English"
+              ? "Меня зовут " + prefs.name + ". Я ваш персональный ассистент."
+              : "I'm " + prefs.name + ", your personal assistant.",
+        private: true,
+      },
+      null,
+      JSON.stringify({ thread, kind: "assistant", parent: user.id, refs: [] }),
+    );
+  const search = await m.search({ query });
+  const evidence = search.sources.filter((s) => s.id !== user.id);
+  const localized = (ru: string, en: string, ka: string) =>
+    prefs.language === "ქართული" ? ka : prefs.language === "English" ? en : ru;
+  let answer = localized(
+    "Сообщение сохранено. Ассистент временно недоступен.",
+    "Message saved. The assistant is temporarily unavailable.",
+    "შეტყობინება შენახულია. ასისტენტი დროებით მიუწვდომელია.",
+  );
+  let offline = !respond;
+  let refs: string[] = [];
+  if (respond) {
+    try {
+      const result = await respond({
+        query,
+        preferences: prefs && {
+          name: prefs.name,
+          style: prefs.style,
+          language: prefs.language,
+        },
+        history: history.reverse(),
+        evidence,
+        personal: search.route !== "none",
+      });
+      const selected = evidence.filter((s) =>
+        result.ids.includes(String(s.id)),
+      );
+      const active = await m.rows(
+        "SELECT id FROM messages WHERE active=1 AND private=0 AND id IN(SELECT value FROM json_each(?))",
+        JSON.stringify(selected.map((r) => r.id)),
+      );
+      refs = active.map((r) => String(r.id));
+      const unsupported =
+        refs.length !== result.ids.length ||
+        (question && search.route !== "none" && !refs.length);
+      answer = unsupported
+        ? localized(
+            "В памяти пока нет подтверждения. Уточните вопрос или добавьте запись.",
+            "I couldn't verify this in your records. Please clarify or add an entry.",
+            "ჩანაწერებში დასტური ვერ ვიპოვე. დააზუსტეთ კითხვა ან დაამატეთ ჩანაწერი.",
+          )
+        : result.answer;
+      if (unsupported) refs = [];
+    } catch (error) {
+      offline = true;
+      if (error instanceof DailyLimit)
+        answer = localized(
+          "Сообщение сохранено. Достигнут суточный лимит DeepSeek на стенде. Он обновится в 00:00 UTC.",
+          "Message saved. This site's daily DeepSeek limit resets at 00:00 UTC.",
+          "შეტყობინება შენახულია. DeepSeek-ის დღიური ლიმიტი განახლდება 00:00 UTC-ზე.",
+        );
+    }
+  }
+  if (offline && question && evidence.length) {
+    answer +=
+      " " +
+      localized(
+        "Ниже похожие записи. Ответ по ним не проверен.",
+        "These records may be related. No answer has been verified.",
+        "ქვემოთ მოცემულია მსგავსი ჩანაწერები. პასუხი გადამოწმებული არ არის.",
+      );
+    refs = evidence.slice(0, 3).map((r) => String(r.id));
+  }
+  return m.save(
+    { key: ext + ".reply", body: answer, private: true },
+    null,
+    JSON.stringify({ thread, kind: "assistant", parent: user.id, refs }),
+  );
+}
+export async function life(
+  m: Memory,
+  path: string,
+  data: unknown,
+  respond?: Dialogue,
+) {
+  switch (path) {
+    case "find": {
+      const { query, before } = z
+        .strictObject({
+          query: z.string().trim().min(1).max(1000),
+          before: z.number().int().positive().optional(),
+        })
+        .parse(data);
+      const cursor = before ?? Number.MAX_SAFE_INTEGER;
+      // SQLite's built-in lower() only covers ASCII. Search bounded pages on the owner side.
+      const entries = await m.rows(
+        "SELECT rowid as cursor," +
+          fields +
+          " FROM messages WHERE " +
+          project +
+          " AND active=1 AND coalesce(json_extract(meta,'$.kind'),'memory')<>'settings' AND rowid<? ORDER BY rowid DESC LIMIT 81",
+        cursor,
+      );
+      const fold = (s: string) =>
+        s.normalize("NFKC").toLowerCase().replaceAll("ё", "е");
+      const q = fold(query);
+      return {
+        items: entries
+          .slice(0, 80)
+          .filter((row) =>
+            fold(
+              [row.body, format(row).meta.folder, format(row).meta.date].join(
+                " ",
+              ),
+            ).includes(q),
+          )
+          .map(format),
+        next: entries.length > 80 ? entries[79].cursor : null,
+      };
+    }
+    case "list": {
+      const { before, section, thread } = z
+        .strictObject({
+          section: view.optional(),
+          thread: uuid.optional(),
+          before: z.number().int().positive().optional(),
+        })
+        .parse(data);
+      const saved = await currentSettings(m);
+      const filter = thread
+        ? " AND json_extract(meta,'$.thread')=?"
+        : section === "memory"
+          ? " AND (coalesce(json_extract(meta,'$.kind'),'memory')='memory' OR (json_extract(meta,'$.kind')='user' AND private=0))"
+          : section && kinds.safeParse(section).success
+            ? " AND json_extract(meta,'$.kind')=?"
+            : section === "history" || section === "chat"
+              ? " AND json_extract(meta,'$.thread') IS NOT NULL"
+              : "";
+      const rows = await m.rows(
+        "SELECT rowid as cursor," +
+          fields +
+          " FROM messages WHERE " +
+          project +
+          filter +
+          " AND active=1 AND coalesce(json_extract(meta,'$.kind'),'memory')<>'settings' AND rowid<? ORDER BY rowid DESC LIMIT 81",
+        ...(filter.endsWith("=?") ? [thread ?? section!] : []),
+        before ?? Number.MAX_SAFE_INTEGER,
+      );
+      return {
+        items: rows.slice(0, 80).map(format),
+        next: rows.length > 80 ? rows[79].cursor : null,
+        settings: parseSettings(saved),
+        version: saved?.id ?? null,
+      };
+    }
+    case "settings": {
+      const { key, version, value } = z
+        .strictObject({ key: uuid, version: uuid.nullable(), value: settings })
+        .parse(data);
+      const current = await currentSettings(m);
+      if ((current?.id ?? null) !== version) throw new Failure(409);
+      return m.save(
+        { key: "prefs." + key, body: JSON.stringify(value), private: true },
+        version,
+        JSON.stringify({ kind: "settings" }),
+      );
+    }
+    case "facts": {
+      const { id, processNow } = z
+        .strictObject({ id: uuid, processNow: z.boolean().optional() })
+        .parse(data);
+      const [row] = await m.rows(
+        "SELECT id FROM messages WHERE " +
+          project +
+          " AND active=1 AND private=0 AND id=?",
+        id,
+      );
+      if (!row) throw new Failure(404);
+      if (processNow) await m.work(id);
+      const [job] = await m.rows("SELECT state,due FROM jobs WHERE id=?", id);
+      const facts = await m.rows(
+        "SELECT field,value,quote,status FROM facts WHERE id=? ORDER BY field,value LIMIT 12",
+        id,
+      );
+      return {
+        state:
+          job?.state === "pending" && Number(job.due) > m.now()
+            ? "waiting"
+            : (job?.state ?? "unknown"),
+        facts,
+      };
+    }
+    case "save": {
+      const {
+        body,
+        key,
+        revision,
+        private: hidden,
+        share,
+        ...meta
+      } = item.parse(data);
+      if (meta.kind === "finance" && (!meta.minor || !meta.currency))
+        throw new Failure(400);
+      if (meta.kind === "event" && !meta.date) throw new Failure(400);
+      let stored = JSON.stringify(meta);
+      if (revision) {
+        const [old] = await m.rows(
+          "SELECT meta FROM messages WHERE " + project + " AND id=?",
+          revision,
+        );
+        if (old && format(old).meta.kind === "user" && meta.kind === "memory") {
+          stored = JSON.stringify({
+            ...meta,
+            kind: "user",
+            thread: format(old).meta.thread,
+          });
+        } else if (!old || !kinds.safeParse(format(old).meta.kind).success)
+          throw new Failure(409);
+      }
+      return m.save(
+        { key: "item." + key, body, private: hidden },
+        revision ?? null,
+        stored,
+        share,
+      );
+    }
+    case "versions": {
+      const { id } = z.strictObject({ id: uuid }).parse(data);
+      const rows = await m.rows(
+        "WITH RECURSIVE versions AS (SELECT " +
+          fields +
+          " FROM messages WHERE " +
+          project +
+          " AND id=? UNION ALL SELECT m.id,m.body,m.created,m.private,m.revision,m.active,m.meta FROM messages m JOIN versions v ON v.revision=m.id LIMIT 100) SELECT * FROM versions",
+        id,
+      );
+      return rows.map(format);
+    }
+    case "delete": {
+      const { id } = z.strictObject({ id: uuid }).parse(data);
+      const chain =
+        "WITH RECURSIVE versions(id,revision) AS (SELECT id,revision FROM messages WHERE " +
+        project +
+        " AND id=? AND active=1 AND coalesce(json_extract(meta,'$.kind'),'memory')<>'settings' UNION ALL SELECT m.id,m.revision FROM messages m JOIN versions v ON v.revision=m.id) ";
+      const affected =
+        " WHERE id IN (SELECT id FROM versions) OR json_extract(meta,'$.parent') IN (SELECT id FROM versions) OR EXISTS (SELECT 1 FROM json_each(messages.meta,'$.refs') WHERE value IN (SELECT id FROM versions))";
+      await m.store.batch([
+        [
+          chain +
+            "INSERT OR IGNORE INTO tombstones SELECT owner_id,id,external_id FROM messages" +
+            affected,
+          id,
+        ],
+        [chain + "DELETE FROM messages" + affected, id],
+      ]);
+      return { ok: true };
+    }
+    case "talk":
+      return talk(m, data, respond);
+    default:
+      throw new Failure(404);
+  }
+}

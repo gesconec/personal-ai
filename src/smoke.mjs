@@ -16,6 +16,11 @@ try {
       .replaceAll("\n", " ")
       .replaceAll(";", ";\n"),
   );
+  await db.exec(
+    readFileSync("migrations/0004.sql", "utf8")
+      .replaceAll("\n", " ")
+      .replaceAll(";", ";\n"),
+  );
   const call = async (path, payload) => {
     const r = await worker.fetch(
       new Request("http://localhost/v1/" + path, {

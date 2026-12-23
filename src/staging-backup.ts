@@ -15,6 +15,7 @@ const base = z.object({
 });
 const record = base.extend({
   kind: z.literal(0),
+  meta: z.string(),
   body: z.string(),
   created: z.iso.datetime(),
   private: z.union([z.literal(0), z.literal(1)]),
@@ -29,10 +30,10 @@ const envelope = z.tuple([
   }),
 ]);
 const snapshotSql = `
-  SELECT 0 AS kind, owner_id,id,external_id,body,created,private,revision,active FROM messages
+  SELECT 0 AS kind, owner_id,id,external_id,body,created,private,revision,active,meta,rowid AS sequence FROM messages
   UNION ALL
-  SELECT 1 AS kind, owner_id,id,external_id,NULL,NULL,NULL,NULL,NULL FROM tombstones
-  ORDER BY kind,id LIMIT 20001
+  SELECT 1 AS kind, owner_id,id,external_id,NULL,NULL,NULL,NULL,NULL,NULL,rowid FROM tombstones
+  ORDER BY kind,sequence LIMIT 20001
 `;
 const [command, path, destination] = process.argv.slice(2);
 const hex = process.env.PERSONAL_AI_BACKUP_KEY ?? "";

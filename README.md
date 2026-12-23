@@ -1,6 +1,7 @@
-# Personal AI — стартовый пакет для Codex
-Цель: персональный ассистент одного владельца, единое ядро долговременной памяти, Telegram и личный сайт. Первый релиз — проверяемый Memory Engine, не весь Life OS сразу.
+# Life OS 3.0
 
-Порядок чтения: AGENTS.md → docs/MEMORY_ENGINE_SPEC.md → docs/ACCEPTANCE.md → docs/DEPLOYMENT.md → docs/STATUS.md. PROMPT_FOR_CODEX.md — стартовая команда для Codex. Это спецификация, не готовый код или развернутый сервис.
+[Тестовый сайт](https://personal-ai-memory-staging.konungatt.workers.dev/) работает для одного владельца. На основном компьютере запустите tools/open-life.cmd и введите одноразовый код. Пока используйте только вымышленные сведения.
 
-Принцип: D1/SQL — авторитетный источник, Vectorize — восстанавливаемый производный индекс; LLM не является базой данных. Все сообщения сохраняются, только релевантная информация попадает в контекст модели. Полное отсутствие ошибок недостижимо; необходимы измеримые показатели и честная деградация.
+[ТЗ](docs/LIFE_OS_SPEC.md) · [Статус](docs/PROJECT_STATUS.md) · [План](docs/ROADMAP.md) · [Архитектура](docs/ARCHITECTURE.md) · [Память](docs/MEMORY_ENGINE.md) · [Схема](docs/DATABASE_SCHEMA.md) · [Безопасность](docs/SECURITY.md) · [Восстановление](docs/BACKUP_AND_RESTORE.md) · [Проверки](docs/TEST_REPORT.md) · [Изменения](docs/CHANGELOG.md)
+
+Для сборки используйте Node 22.22 и npm ci --ignore-scripts. Команды npm run build, npm run check и npm run smoke собирают сайт, проверяют исходники и локальный Worker. Для npm run test:web нужен Edge либо путь к Chromium в BROWSER_PATH. Команда npm run languages использует локальные модели из model.ps1 и проверяет русский, английский и грузинский.

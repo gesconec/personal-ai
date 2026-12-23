@@ -6,17 +6,20 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "tsc && node --experimental-sqlite --test dist/test.js dist/retrieval.test.js",
-    "build": "tsc",
+    "test": "tsc && node --experimental-sqlite --test dist/test.js dist/retrieval.test.js dist/life.test.js",
+    "build": "tsc && node tools/build-web.mjs",
     "check": "prettier --check src && tsc --noEmit && npm test && node dist/scan.js",
     "cli": "node --experimental-sqlite dist/cli.js",
-    "languages": "tsc && node --experimental-sqlite dist/languages.js",
-    "smoke": "wrangler deploy --dry-run --config wrangler.local.jsonc --outdir .wrangler/check && node src/smoke.mjs"
+    "languages": "tsc && node --experimental-sqlite dist/priority.js",
+    "smoke": "node tools/build-web.mjs && wrangler deploy --dry-run --config wrangler.local.jsonc --outdir .wrangler/check && node src/smoke.mjs",
+    "test:web": "npm run build && node --experimental-sqlite tools/test-web.mjs"
   },
   "keywords": [],
   "author": "",
   "devDependencies": {
     "@types/node": "22.20.8",
+    "lucide-static": "0.544.0",
+    "playwright-core": "1.56.1",
     "prettier": "3.10.3",
     "typescript": "5.9.3",
     "wrangler": "4.177.0"

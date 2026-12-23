@@ -46,7 +46,8 @@ export async function nearest(m: Memory, index: Index, q: number[]) {
   }
   if (!scores.size) return scores;
   const active = await m.rows(
-    "SELECT id FROM messages WHERE owner_id='local' AND private=0 AND active=1 AND id IN(SELECT value FROM json_each(?))",
+    "SELECT id FROM messages WHERE owner_id='local' AND private=0 AND active=1 AND id IN(SELECT value FROM json_each(?))" +
+      (m.web ? " AND external_id NOT LIKE 'smoke-e5-%'" : ""),
     JSON.stringify([...scores.keys()]),
   );
   const valid = new Set(active.map((r) => r.id));

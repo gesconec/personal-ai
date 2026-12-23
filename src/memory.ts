@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { vocabulary, conceptOverlap } from "./vocabulary.js";
 import { asksForCompletedDelivery, completionWeight } from "./delivery.js";
 export type Row = Record<string, string | number | null>;
 export type Statement = [string, ...(string | number | null)[]];
@@ -48,7 +49,7 @@ function normalize(s: string) {
 }
 export function words(s: string) {
   const text = normalize(s);
-  const extra: string[] = [];
+  const extra: string[] = vocabulary(text);
   for (const [, num] of text.matchAll(/\p{L}(\d+)/gu)) extra.push("@" + num);
   for (const [, prefix, num] of text.matchAll(/(\p{L}+)\s*[-#№]?\s*(\d+)/gu)) {
     extra.push("#" + num);
@@ -80,6 +81,17 @@ export function words(s: string) {
               "мой",
               "меня",
               "где",
+              "სად",
+              "რა",
+              "არის",
+              "როდის",
+              "ჩემი",
+              "ჩემს",
+              "ვინ",
+              "და",
+              "მე",
+              "მაქვს",
+              "რომელი",
               "the",
               "where",
               "are",
@@ -108,7 +120,16 @@ const personalReference =
 const generalRequest =
   /^(?:(?:объясни|переведи|напиши|сколько будет|what is|explain|translate|write|how many|explica|écris|erkläre|o que é|اشرح)(?=$|[^\p{L}\p{M}])|[^。！？]{1,80}(?:説明して|翻訳して)[。！？]?$)/iu;
 function usesMemory(query: string) {
-  return personalReference.test(query) || !generalRequest.test(query);
+  const personalKa =
+    /(?:^|[^\p{L}])(?:ჩემ\p{L}*|ჩვენ\p{L}*|მაქვს|მყავს|მქონდა|მყავდა)(?!\p{L})/u;
+  return (
+    personalReference.test(query) ||
+    personalKa.test(query) ||
+    !(
+      generalRequest.test(query) ||
+      /^(?:რა არის|ამიხსენი|თარგმნე|დაწერე|რამდენია)(?!\p{L})/u.test(query)
+    )
+  );
 }
 function fittingExcerpt(source: Row, keys: string[], limit: number) {
   const body = String(source.body);
@@ -154,6 +175,7 @@ export const candidates = z.strictObject({
     .max(12),
 });
 export interface Provider {
+  respond?: import("./life.js").Dialogue;
   nearest?: (m: Memory, query: number[]) => Promise<Map<string, number>>;
   profile?: string;
   embed?: (s: string, kind?: "query" | "passage") => Promise<number[]>;
@@ -168,6 +190,7 @@ export function unit(v: number[]) {
   return v.map((x) => x / n);
 }
 export class Memory {
+  web = false;
   constructor(
     public store: Store,
     public ai: Provider = {},
@@ -176,24 +199,35 @@ export class Memory {
   async rows(sql: string, ...args: (string | number | null)[]) {
     return (await this.store.batch([[sql, ...args]]))[0];
   }
-  async save(input: unknown, revision: string | null = null) {
+  async save(
+    input: unknown,
+    revision: string | null = null,
+    meta = "{}",
+    allowShare = false,
+  ) {
     const { key, body, created, private: hidden } = message.parse(input);
     const id = crypto.randomUUID(),
       priv = Number(hidden || secret(body));
     const batch: Statement[] = [
       [
-        "INSERT INTO messages(owner_id,id,external_id,body,created,private,revision) SELECT 'local',?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM tombstones WHERE external_id=? OR id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=? AND active=1 AND private<=?)) ON CONFLICT(owner_id,external_id) DO NOTHING",
+        "INSERT INTO messages(owner_id,id,external_id,body,created,private,revision,meta) SELECT 'local',?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM tombstones WHERE external_id=? OR id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=? AND active=1 AND private<=?)) " +
+          "AND (json_extract(?,'$.parent') IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=json_extract(?,'$.parent') AND active=1)) " +
+          "AND NOT EXISTS(SELECT 1 FROM json_each(?,'$.refs') ref WHERE NOT EXISTS(SELECT 1 FROM messages WHERE id=ref.value AND active=1 AND private=0)) ON CONFLICT(owner_id,external_id) DO NOTHING",
         id,
         key,
         body,
         new Date(created ?? this.now()).toISOString(),
         priv,
         revision,
+        meta,
         key,
         id,
         revision,
         revision,
-        priv,
+        allowShare ? 1 : priv,
+        meta,
+        meta,
+        meta,
       ],
       [
         "UPDATE messages SET active=0 WHERE id=? AND EXISTS(SELECT 1 FROM messages WHERE id=?)",
@@ -210,13 +244,27 @@ export class Memory {
         id,
       ],
       [
-        "SELECT id,private FROM messages WHERE owner_id='local' AND external_id=? AND body=? AND revision IS ? AND private=?",
+        "SELECT id,private FROM messages WHERE owner_id='local' AND external_id=? AND body=? AND revision IS ? AND private=? AND meta=?",
         key,
         body,
         revision,
         priv,
+        meta,
       ],
     ];
+    if (revision) {
+      // Keep the original for the owner's history, retire its searchable copies.
+      for (const table of ["jobs", "terms", "chunks", "facts"]) {
+        batch.splice(-1, 0, [
+          "DELETE FROM " +
+            table +
+            " WHERE id=? AND EXISTS(SELECT 1 FROM messages WHERE id=? AND revision=?)",
+          revision,
+          id,
+          revision,
+        ]);
+      }
+    }
     const [row] = (await this.store.batch(batch)).at(-1)!;
     if (!row) throw new Failure(409);
     return row;
@@ -236,23 +284,34 @@ export class Memory {
       "UPDATE jobs SET state='pending',attempt=0,due=0,lease=NULL WHERE state!='running' AND id IN (SELECT id FROM messages WHERE active=1 AND private=0)",
     );
   }
-  async work() {
+  async work(onlyId?: string) {
     const lease = crypto.randomUUID(),
       now = this.now();
     const [job] = await this.rows(
-      "UPDATE jobs SET state='running',attempt=attempt+1,due=?,lease=? WHERE id=(SELECT id FROM jobs WHERE state IN ('pending','running') AND due<=? ORDER BY due LIMIT 1) RETURNING id,attempt",
+      "UPDATE jobs SET state='running',attempt=attempt+1,due=?,lease=? WHERE id=(SELECT id FROM jobs WHERE state IN ('pending','running') AND due<=? " +
+        (onlyId ? "AND id=? " : "") +
+        "ORDER BY due LIMIT 1) RETURNING id,attempt",
       now + 120000,
       lease,
       now,
+      ...(onlyId ? [onlyId] : []),
     );
     if (!job) return false;
     const id = String(job.id);
     try {
       const [m] = await this.rows(
-        "SELECT body FROM messages WHERE id=? AND private=0",
+        "SELECT body,active FROM messages WHERE id=? AND private=0",
         id,
       );
       if (!m) return true;
+      if (!m.active) {
+        await this.rows(
+          "UPDATE jobs SET state='done',lease=NULL WHERE id=? AND lease=?",
+          id,
+          lease,
+        );
+        return true;
+      }
       const body = String(m.body);
       const batch: Statement[] = [];
       const guard = " FROM jobs WHERE id=? AND lease=?";
@@ -366,7 +425,9 @@ export class Memory {
     let vectorBackend: string | undefined;
     if (route === "none" || secret(query))
       return { route: "none", sources: [], partial };
-    const scope = "m.active=1 AND m.private=0 AND m.created>=? AND m.created<?";
+    const scope =
+      "m.active=1 AND m.private=0 AND m.created>=? AND m.created<?" +
+      (this.web ? " AND m.external_id NOT LIKE 'smoke-e5-%'" : "");
     const range = [
       filters.from ? new Date(filters.from).toISOString() : "",
       filters.to ? new Date(filters.to).toISOString() : "Z",
@@ -424,10 +485,14 @@ export class Memory {
           }
         }
         if (!scores.size) vectorBackend = "sql";
-        if (!scores.size)
+        // A successful ANN query can still miss newly indexed passages.
+        // Merge only a bounded window when the index already returned hits.
+        const supplement = scores.size > 0;
+        try {
           for (const c of await this.rows(
             "SELECT c.id,c.vector FROM chunks c JOIN messages m USING(id) WHERE c.profile=? AND c.vector IS NOT NULL AND " +
-              scope,
+              scope +
+              (supplement ? " ORDER BY c.rowid DESC LIMIT 32" : ""),
             this.ai.profile ?? "",
             ...range,
           )) {
@@ -440,6 +505,10 @@ export class Memory {
                 Math.max(scores.get(String(c.id)) ?? 0, score),
               );
           }
+        } catch (error) {
+          if (!supplement) throw error;
+          partial.push("recent_vectors");
+        }
         if (!scores.size) partial.push("empty_vector");
         channels.push(
           [...scores]
@@ -527,6 +596,26 @@ export class Memory {
           partial.push("rerank");
         }
       }
+    }
+    // Resolve close results within the shortlist, preserving identifiers and exact facts.
+    const concepts = tokens.filter((t) => t.startsWith("~"));
+    if (
+      (route === "mixed" || route === "lexical") &&
+      concepts.length &&
+      !numbers.length &&
+      !channels[0].length &&
+      pool.length > 1
+    ) {
+      const head = pool.slice(0, 4);
+      const scored = head.map((id) => ({
+        id,
+        overlap: conceptOverlap(
+          concepts,
+          String(rows.find((r) => r.id === id)?.body ?? ""),
+        ),
+      }));
+      scored.sort((a, b) => b.overlap - a.overlap);
+      pool.splice(0, head.length, ...scored.map((r) => r.id));
     }
     const sources: Row[] = [];
     let left = budget;
