@@ -98,7 +98,7 @@ async function transcribeVoice(
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (!bytes.length || bytes.length > VOICE_MAX_BYTES) return null;
     const result = z.object({ text: z.string() }).safeParse(
-      await ai.run("@cf/openai/whisper-large-v3-turbo", {
+      await ai.run("@cf/openai/whisper", {
         audio: Array.from(bytes),
       }),
     );
