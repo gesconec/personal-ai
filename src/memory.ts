@@ -177,6 +177,7 @@ export const candidates = z.strictObject({
 });
 export interface Provider {
   planReminder?: import("./reminders.js").ReminderPlanner;
+  planFinance?: import("./ledger.js").FinancePlanner;
   respond?: import("./life.js").Dialogue;
   nearest?: (m: Memory, query: number[]) => Promise<Map<string, number>>;
   profile?: string;

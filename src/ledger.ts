@@ -118,6 +118,169 @@ export function asksFinance(query: string) {
   );
 }
 
+export const financeActionDraft = z.strictObject({
+  amount: z.number().positive().max(1e10),
+  currency: currencyCode.nullable(),
+  direction: z.enum(["in", "out"]),
+  account: accountName.nullable(),
+  category: z.string().trim().min(1).max(80).nullable(),
+  note: z.string().trim().min(1).max(240),
+  date: z.iso.date().nullable(),
+});
+export type FinanceActionDraft = z.infer<typeof financeActionDraft>;
+export type FinancePlanner = (input: {
+  query: string;
+  now: string;
+  zone: string;
+  accounts: { name: string; currency: string }[];
+  categories: { in: string[]; out: string[] };
+}) => Promise<FinanceActionDraft | null>;
+
+export function financeActionRequest(query: string) {
+  if (/[?？]\s*$/.test(query)) return false;
+  if (
+    /^(?:сколько|како[йея]|почему|зачем|когда|где|что|how|what|why|when|where|რა|რამდენი|რატომ)/iu.test(
+      query,
+    )
+  )
+    return false;
+  if (/\bне\s+(?:добавляй|вноси|записывай|трать)/iu.test(query)) return false;
+  return (
+    /(?:добав|внес|запиш|записал|начисл|получил|заработал|потратил|оплатил|купил|заплатил|отдал|положил|снял|вернул|\badd\b|\bspent\b|\bspend\b|\bpaid\b|\bpay\b|\bbought\b|\bbuy\b|\bearned\b|\breceived\b|\bdeposit\b|დამატ|დავხარჯ|გადავიხად|მივიღ)/iu.test(
+      query,
+    ) && /\d/.test(query)
+  );
+}
+
+const currencyWords: [RegExp, string][] = [
+  [/лари|ლარი|\bGEL\b|₾/iu, "GEL"],
+  [/доллар|\bUSD\b|\$/iu, "USD"],
+  [/рубл|\bRUB\b|₽/iu, "RUB"],
+  [/евро|\bEUR\b|€/iu, "EUR"],
+  [/гривн|\bUAH\b|₴/iu, "UAH"],
+  [/драм|\bAMD\b/iu, "AMD"],
+  [/фунт|\bGBP\b|£/iu, "GBP"],
+  [/тенге|\bKZT\b/iu, "KZT"],
+  [/злот|\bPLN\b/iu, "PLN"],
+  [/лир|\bTRY\b/iu, "TRY"],
+];
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const mentions = (text: string, name: string) =>
+  new RegExp(
+    "(?:^|[^\\p{L}\\p{N}])" + escapeRegExp(name) + "(?:$|[^\\p{L}\\p{N}])",
+    "iu",
+  ).test(text);
+
+export async function interpretFinanceAction(
+  query: string,
+  now: number,
+  zone: string,
+  accounts: { name: string; currency: string }[],
+  categories: { in: string[]; out: string[] },
+  planner?: FinancePlanner,
+): Promise<FinanceActionDraft | null> {
+  const text = query.normalize("NFKC");
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(
+    now,
+  );
+  const amountText = text.match(/\d+(?:[.,]\d{1,2})?/)?.[0];
+  const amount = amountText ? Number(amountText.replace(",", ".")) : null;
+  const currencyHit = currencyWords.find(([re]) => re.test(text));
+  const currency = currencyHit?.[1] ?? null;
+  const currencyText = currencyHit ? text.match(currencyHit[0])?.[0] : null;
+  const direction =
+    /расход|потратил|оплатил|купил|заплатил|отдал|снял|spent|paid|bought|withdraw|დავხარჯ|გადავიხად/iu.test(
+      text,
+    )
+      ? "out"
+      : "in";
+  const knownAccount =
+    accounts
+      .filter((a) => mentions(text, a.name.normalize("NFKC")))
+      .sort((a, b) => b.name.length - a.name.length)[0] ?? null;
+  let accountName = knownAccount?.name ?? null;
+  if (!accountName) {
+    const candidate =
+      text.match(/(?:раздел|счёт|счет|account)\s+([\p{L}\p{N}_-]+)/iu)?.[1] ??
+      text.match(/(?:на|to)\s+([A-Z][\p{L}\p{N}_-]*)/u)?.[1] ??
+      null;
+    const isCategory =
+      candidate &&
+      [...categories.in, ...categories.out].some(
+        (c) =>
+          c.normalize("NFKC").toLowerCase() ===
+          candidate.normalize("NFKC").toLowerCase(),
+      );
+    if (candidate && !isCategory) accountName = candidate;
+  }
+  const labels = direction === "in" ? categories.in : categories.out;
+  const category =
+    labels
+      .filter((c) => mentions(text, c.normalize("NFKC")))
+      .sort((a, b) => b.length - a.length)[0] ?? null;
+  const iso = text.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0] ?? null;
+  const dayWord = text.match(/вчера|сегодня|yesterday|today|გუშინ|დღეს/iu)?.[0];
+  let date = iso;
+  if (!date && dayWord) {
+    const day = new Date(today + "T12:00:00Z");
+    if (/вчера|yesterday|გუშინ/iu.test(dayWord))
+      day.setUTCDate(day.getUTCDate() - 1);
+    date = day.toISOString().slice(0, 10);
+  }
+  let model: FinanceActionDraft | null = null;
+  if (planner && (!amount || (!currency && !accountName))) {
+    try {
+      const parsed = await planner({
+        query,
+        now: today,
+        zone,
+        accounts: accounts.map(({ name, currency }) => ({ name, currency })),
+        categories,
+      });
+      if (parsed) model = financeActionDraft.parse(parsed);
+    } catch {
+      // Local parsing remains available without the model.
+    }
+  }
+  const verb = text.match(
+    /(?:добавь|добавить|внеси|внести|запиши|записать|начисли|получил|заработал|потратил|оплатил|купил|заплатил|отдал|положил|снял|вернул|\badd\b|\bspent\b|\bpaid\b|\bbought\b|\bearned\b|\breceived\b|დამატე|დავხარჯე|გადავიხადე|მივიღე)/iu,
+  )?.[0];
+  let note = text;
+  for (const part of [
+    amountText,
+    currencyText,
+    accountName,
+    category,
+    iso,
+    dayWord,
+    verb,
+  ])
+    if (part)
+      note = note.replace(
+        new RegExp(escapeRegExp(part.normalize("NFKC")), "iu"),
+        " ",
+      );
+  note =
+    note
+      .replace(
+        /(?:^|\s)(?:на|в|раздел|счёт|счет|to|from|on|for|into)(?=\s|$)/giu,
+        " ",
+      )
+      .replace(/\s{2,}/g, " ")
+      .trim()
+      .slice(0, 240) || (direction === "in" ? "Доход" : "Расход");
+  const parsed = financeActionDraft.safeParse({
+    amount: amount ?? model?.amount,
+    currency: currency ?? model?.currency ?? knownAccount?.currency ?? null,
+    direction: model && !amount ? model.direction : direction,
+    account: accountName ?? model?.account ?? null,
+    category: category ?? model?.category ?? null,
+    note: model?.note || note,
+    date: date ?? model?.date ?? null,
+  });
+  return parsed.success ? parsed.data : null;
+}
+
 const monthNames = [
   "январ|january|იანვარ",
   "феврал|february|თებერვალ",

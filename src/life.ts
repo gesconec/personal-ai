@@ -11,8 +11,10 @@ import {
 import {
   asksFinance,
   filters,
+  financeActionRequest,
   financialContext,
   garage,
+  interpretFinanceAction,
   ledger,
   saveBook,
 } from "./ledger.js";
@@ -153,13 +155,12 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   };
   const createReminder = reminderRequest(query);
   const financeQuestion = asksFinance(query);
-  const history = financeQuestion
-    ? []
-    : await m.rows(
-        "SELECT substr(body,1,1000) AS body FROM messages WHERE active=1 AND private=0 AND json_extract(meta,'$.thread')=? AND json_extract(meta,'$.kind')='user' AND external_id<>? ORDER BY rowid DESC LIMIT 3",
-        thread,
-        ext,
-      );
+  const financeAction = financeActionRequest(query);
+  const history = await m.rows(
+    "SELECT substr(body,1,1000) AS body,json_extract(meta,'$.kind') AS kind FROM messages WHERE active=1 AND json_extract(meta,'$.thread')=? AND json_extract(meta,'$.kind') IN ('user','assistant') AND external_id<>? ORDER BY rowid DESC LIMIT 8",
+    thread,
+    ext,
+  );
   const question =
     /[?？]|^(?:სად|ვინ|როდის|რა|რომელი|რატომ|რამდენი|როგორ|მითხარი|შემახსენე|где|кто|когда|как|сколько|почему|расскажи|напомни|which|what|how|where|who|when|why)(?!\p{L})|^како[йеяюи]/iu.test(
       query,
@@ -168,7 +169,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     {
       key: ext,
       body: query,
-      private: question || financeQuestion || createReminder,
+      private: question || financeQuestion || createReminder || financeAction,
     },
     null,
     JSON.stringify({ thread, kind: "user" }),
@@ -257,6 +258,121 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     );
   const localized = (ru: string, en: string, ka: string) =>
     prefs.language === "ქართული" ? ka : prefs.language === "English" ? en : ru;
+  if (financeAction) {
+    const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
+    const say = (body: string) =>
+      m.save(
+        { key: ext + ".reply", body, private: true },
+        null,
+        JSON.stringify({
+          thread,
+          kind: "assistant",
+          parent: user.id,
+          refs: [],
+        }),
+      );
+    const { book, balances } = await garage(m);
+    if (!book.assistantAccess)
+      return say(
+        localized(
+          "Чтобы я мог записывать операции, включите «Доступ ассистента» в разделе «Финансы» → «Настройки».",
+          "To let me record entries, enable assistant access under Finances → Settings.",
+          "ჩანაწერების დასამატებლად ჩართეთ ასისტენტის წვდომა ფინანსების პარამეტრებში.",
+        ),
+      );
+    const draft = await interpretFinanceAction(
+      query,
+      m.now(),
+      timeZone,
+      balances,
+      { in: book.in, out: book.out },
+      m.ai.planFinance,
+    );
+    if (!draft)
+      return say(
+        localized(
+          "Укажите сумму, например «Добавь 10 лари на BOG» или «Потратил 25 лари на такси».",
+          "Specify an amount, e.g. “Add 10 GEL to BOG” or “Spent 25 GEL on a taxi”.",
+          "მიუთითეთ თანხა, მაგალითად „დაამატე 10 ლარი BOG-ზე“.",
+        ),
+      );
+    const norm = (s: string) => s.normalize("NFKC").toLowerCase();
+    const account = draft.account
+      ? balances.find((b) => norm(b.name) === norm(draft.account!))
+      : undefined;
+    if (draft.account && !account)
+      return say(
+        localized(
+          `Счёт «${draft.account}» не найден. Доступны: ${balances.map((b) => b.name).join(", ") || "нет счетов"}.`,
+          `Account “${draft.account}” not found. Available: ${balances.map((b) => b.name).join(", ") || "none"}.`,
+          `ანგარიში „${draft.account}“ ვერ მოიძებნა.`,
+        ),
+      );
+    const currency = account?.currency ?? draft.currency;
+    if (!currency)
+      return say(
+        localized(
+          "Уточните валюту или счёт, например «10 лари на BOG».",
+          "Specify a currency or account, e.g. “10 GEL to BOG”.",
+          "მიუთითეთ ვალუტა ან ანგარიში.",
+        ),
+      );
+    if (account && draft.currency && draft.currency !== account.currency)
+      return say(
+        localized(
+          `Счёт ${account.name} ведётся в ${account.currency}, а не в ${draft.currency}.`,
+          `Account ${account.name} is kept in ${account.currency}, not ${draft.currency}.`,
+          `ანგარიში ${account.name} იწარმოება ${account.currency}-ში.`,
+        ),
+      );
+    const minor =
+      Math.round(draft.amount * 100) * (draft.direction === "in" ? 1 : -1);
+    const list = draft.direction === "in" ? book.in : book.out;
+    const category =
+      draft.category && list.includes(draft.category)
+        ? draft.category
+        : list.includes("Другое")
+          ? "Другое"
+          : undefined;
+    const date =
+      draft.date ??
+      new Intl.DateTimeFormat("sv-SE", { timeZone: timeZone }).format(m.now());
+    await life(m, "save", {
+      key,
+      kind: "finance",
+      body: draft.note,
+      minor,
+      currency,
+      wallet: account?.name,
+      folder: category,
+      date,
+      private: true,
+    });
+    const amountText =
+      (minor > 0 ? "+" : "−") +
+      (Math.abs(minor) / 100).toFixed(2) +
+      " " +
+      currency;
+    const after = account
+      ? (await garage(m)).balances.find(
+          (b) => b.name === account.name && b.currency === currency,
+        )
+      : undefined;
+    const balanceText = after
+      ? localized(
+          ` Остаток ${account!.name}: ${(after.balance / 100).toFixed(2)} ${currency}.`,
+          ` Balance of ${account!.name}: ${(after.balance / 100).toFixed(2)} ${currency}.`,
+          ` ${account!.name}-ის ნაშთი: ${(after.balance / 100).toFixed(2)} ${currency}.`,
+        )
+      : "";
+    return say(
+      localized(
+        `Записал ${amountText}${account ? " на " + account.name : ""} · ${category ?? "Без категории"} · ${date.split("-").reverse().join(".")}.${balanceText}`,
+        `Recorded ${amountText}${account ? " to " + account.name : ""} · ${category ?? "Uncategorised"} · ${date}.${balanceText}`,
+        `ჩავწერე ${amountText}${account ? " " + account.name + "-ზე" : ""} · ${category ?? "კატეგორიის გარეშე"} · ${date}.${balanceText}`,
+      ),
+    );
+  }
   const finances = financeQuestion
     ? await financialContext(m, query, "zone" in prefs ? prefs.zone : "UTC")
     : null;

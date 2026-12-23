@@ -138,6 +138,21 @@ try {
     value: { ...after.book, assistantAccess: true },
   });
   assert.match(await askFinances(), /расходы 12\.34/);
+  const added = await call("life/talk", {
+    key: crypto.randomUUID(),
+    thread: crypto.randomUUID(),
+    query: "Добавь 10 лари на A",
+  });
+  const addedBody = (await call("life/versions", { id: added.id }))[0].body;
+  assert.match(addedBody, /\+10\.00 GEL/);
+  assert.match(addedBody, /на A/);
+  const addedEntry = await db
+    .prepare(
+      "SELECT id FROM messages WHERE json_extract(meta,'$.kind')='finance' AND json_extract(meta,'$.wallet')='A' AND json_extract(meta,'$.minor')=1000 ORDER BY rowid DESC LIMIT 1",
+    )
+    .first();
+  assert.ok(addedEntry);
+  await call("life/delete", { id: addedEntry.id });
   await call("life/delete", { id: free.id });
   await call("life/delete", { id: expense.id });
   await call("life/delete", { id: car.id });

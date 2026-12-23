@@ -339,6 +339,61 @@ test("financial assistant access is opt-in and revocable without putting entries
   assert.equal(received.length, 2);
 });
 
+test("finance actions record income and expenses from chat and keep dialogue context", async () => {
+  const received: Parameters<Dialogue>[0][] = [];
+  const memory = new Memory(
+    new Local(),
+    {
+      respond: async (input) => {
+        received.push(input);
+        return { answer: "Не могу выполнить это действие.", ids: [] };
+      },
+    },
+    () => Date.UTC(2026, 11, 5, 10),
+  );
+  const { post } = client(memory);
+  const book = await post("life/garage");
+  const openings = [{ name: "BOG", currency: "GEL", opening: 10000 }];
+  const enabled = await post("life/book", {
+    key: id(),
+    version: book.bookVersion,
+    value: { ...book.book, assistantAccess: true, openings },
+  });
+  const thread = id();
+  const ask = async (query: string) => {
+    const reply = await post("life/talk", { thread, key: id(), query });
+    return (await post("life/versions", { id: reply.id }))[0].body;
+  };
+  const entries = () =>
+    memory.rows(
+      "SELECT json_extract(meta,'$.minor') AS minor,json_extract(meta,'$.wallet') AS wallet,json_extract(meta,'$.currency') AS currency,body FROM messages WHERE active=1 AND json_extract(meta,'$.kind')='finance' ORDER BY rowid",
+    );
+  assert.match(await ask("Добавь 10 лари на BOG"), /\+10\.00 GEL/);
+  assert.match(await ask("Потратил 25 лари на такси"), /−25\.00 GEL/);
+  const rows = await entries();
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].minor, 1000);
+  assert.equal(rows[0].wallet, "BOG");
+  assert.equal(rows[1].minor, -2500);
+  assert.equal(rows[1].currency, "GEL");
+  assert.match(await ask("Добавь 5 лари на XYZ"), /не найден/);
+  assert.equal((await entries()).length, 2);
+  await post("life/book", {
+    key: id(),
+    version: enabled.id,
+    value: { ...book.book, assistantAccess: false, openings },
+  });
+  assert.match(await ask("Добавь 7 лари на BOG"), /Доступ ассистента/);
+  assert.equal((await entries()).length, 2);
+  await ask("Расскажи про фотосинтез");
+  await ask("почему не можешь?");
+  const last = received[received.length - 1];
+  const bodies = last.history.map((h) => h.body);
+  assert.ok(bodies.includes("Не могу выполнить это действие."));
+  assert.ok(bodies.includes("Расскажи про фотосинтез"));
+  assert.ok(last.history.some((h) => h.kind === "assistant"));
+});
+
 test("Telegram accepts only authenticated owner DMs and records one reply on redelivery", async () => {
   const memory = new Memory(new Local(), {
     respond: async () => ({ answer: "Париж", ids: [] }),
