@@ -5,6 +5,37 @@ import { Local } from "./local.js";
 import { cloudModel } from "./worker.js";
 import { sync, nearest, type Index } from "./vectorize.js";
 import { readFileSync } from "node:fs";
+test("known delivery status breaks ties within the requested order", async () => {
+  const m = new Memory(new Local(), {
+    profile: "test",
+    embed: async (text) => (text.includes("подтверждена") ? [1, 1] : [1, 0]),
+  });
+  const { id: cancelled } = await m.save({
+    key: "cancelled",
+    body: "Заказ 6549 отменён. Отправление не получено.",
+  });
+  const { id: delivered } = await m.save({
+    key: "delivered",
+    body: "Заказ 6549 получен, доставка подтверждена.",
+  });
+  await m.save({
+    key: "different",
+    body: "Заказ 6550 доставлен в понедельник.",
+  });
+  while (await m.work()) {}
+  for (const query of [
+    "Was order 6549 delivered?",
+    "Ist die Bestellung 6549 eingetroffen?",
+    "Доставлен ли заказ 6549?",
+  ]) {
+    const result = await m.search({ query });
+    assert.equal(result.ranked?.[0], delivered);
+  }
+  const cancelledQuery = await m.search({
+    query: "Почему заказ 6549 отменён?",
+  });
+  assert.equal(cancelledQuery.ranked?.[0], cancelled);
+});
 test("a long original contributes its relevant excerpt within the budget", async () => {
   const m = new Memory(new Local());
   const body =

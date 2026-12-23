@@ -37,6 +37,15 @@ try {
     $excerpt = $result.sources | Where-Object id -eq $longId | Select-Object -First 1
     Assert-MemoryCheck ($null -ne $excerpt -and $excerpt.body.Contains('на балконе') -and $excerpt.body -ceq $long.Substring($excerpt.offset,$excerpt.body.Length)) long-excerpt
     Invoke-MemoryCheckRequest memory/deletions @{id=$longId} | Out-Null
+    $order = Get-Random -Minimum 100000 -Maximum 999999
+    $cancelled = (Invoke-MemoryCheckRequest messages @{key="$prefix-cancelled"; body="Заказ $order отменён. Товар не получен."}).id
+    $fixtureIds.Add($cancelled)
+    $delivered = (Invoke-MemoryCheckRequest messages @{key="$prefix-delivered"; body="Заказ $order доставлен на склад во вторник."}).id
+    $fixtureIds.Add($delivered)
+    foreach ($text in @("Was order $order delivered?", "Ist die Bestellung $order eingetroffen?", "Доставлен ли заказ $order?")) {
+        $result = Invoke-MemoryCheckRequest memory/search @{query=$text; mode='mixed'}
+        Assert-MemoryCheck ($result.sources[0].id -eq $delivered -and $result.ranked -contains $cancelled) completed-delivery-ranking
+    }
     if (-not $WithoutChat) {
         $questions = @(
             @{query='Where is my spare apartment key?'; known=$true},

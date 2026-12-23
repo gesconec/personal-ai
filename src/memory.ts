@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { asksForCompletedDelivery, completionWeight } from "./delivery.js";
 export type Row = Record<string, string | number | null>;
 export type Statement = [string, ...(string | number | null)[]];
 export interface Store {
@@ -483,6 +484,24 @@ export class Memory {
       JSON.stringify(pool),
       ...range,
     );
+    const numbers = tokens.filter((token) => token.startsWith("="));
+    if (
+      route === "mixed" &&
+      !channels[0].length &&
+      numbers.length === 1 &&
+      asksForCompletedDelivery(query)
+    ) {
+      const weights = new Map(
+        rows.map((row) => {
+          const body = String(row.body);
+          return [
+            String(row.id),
+            words(body).includes(numbers[0]) ? completionWeight(body) : 0,
+          ];
+        }),
+      );
+      pool.sort((a, b) => (weights.get(b) ?? 0) - (weights.get(a) ?? 0));
+    }
     if (
       route === "mixed" &&
       this.ai.rerank &&
