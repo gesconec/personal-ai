@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { type Index, nearest, sync } from "./vectorize.js";
 import {
   Memory,
   Failure,
@@ -12,6 +13,7 @@ interface Prepared {
   bind(...args: unknown[]): Prepared;
 }
 interface Env {
+  VECTORIZE?: Index;
   AI?: { run(model: string, inputs: { text: string[] }): Promise<unknown> };
   DB: {
     prepare(sql: string): Prepared;
@@ -105,7 +107,13 @@ function engine(env: Env) {
           )
         ).map((x) => x.results),
     },
-    { ...deepseek(env), ...cloudModel(env.AI) },
+    {
+      ...deepseek(env),
+      ...cloudModel(env.AI),
+      nearest: env.VECTORIZE
+        ? (m, q) => nearest(m, env.VECTORIZE!, q)
+        : undefined,
+    },
   );
 }
 async function authorize(header: string, key?: string) {
@@ -198,5 +206,6 @@ export default {
   async scheduled(_: unknown, env: Env) {
     const m = engine(env);
     for (let i = 0; i < 5 && (await m.work()); i++) {}
+    if (env.VECTORIZE) await sync(m, env.VECTORIZE);
   },
 };

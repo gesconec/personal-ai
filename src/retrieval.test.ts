@@ -3,6 +3,48 @@ import assert from "node:assert/strict";
 import { Memory } from "./memory.js";
 import { Local } from "./local.js";
 import { cloudModel } from "./worker.js";
+import { sync, nearest, type Index } from "./vectorize.js";
+import { readFileSync } from "node:fs";
+test("Vectorize backfill, retries, stale deletion and fallback", async () => {
+  const db = new Local();
+  let fail = true;
+  const ids = new Set<string>();
+  const index: Index = {
+    upsert: async (rows) => {
+      if (fail) throw Error();
+      for (const row of rows) {
+        assert.equal(row.values.length, 1024);
+        ids.add(row.id);
+      }
+    },
+    deleteByIds: async (keys) => keys.forEach((k) => ids.delete(k)),
+    query: async () => {
+      if (fail) throw Error();
+      return { matches: [...ids].map((id) => ({ id, score: 1 })) };
+    },
+  };
+  const m = new Memory(db, {
+    profile: "test",
+    embed: async () => Array(1024).fill(1),
+    nearest: (m, q) => nearest(m, index, q),
+  });
+  const id = String((await m.save({ key: "one", body: "первый" })).id);
+  await m.work();
+  db.db.exec(readFileSync("migrations/0002.sql", "utf8"));
+  await assert.rejects(sync(m, index));
+  const q = { query: "first" };
+  assert.equal((await m.search(q)).vectorBackend, "sql");
+  fail = false;
+  assert.equal((await sync(m, index)).upserts, 1);
+  assert.equal((await m.search(q)).vectorBackend, "vectorize");
+  await m.remove(id);
+  assert.equal((await m.search(q)).sources.length, 0);
+  assert.equal((await sync(m, index)).deletions, 1);
+  assert.equal(ids.size, 0);
+  await m.save({ key: "two", body: "второй" });
+  await m.work();
+  assert.equal((await sync(m, index)).upserts, 1);
+});
 test("reranker can reorder candidates but cannot introduce new evidence", async () => {
   const m = new Memory(new Local(), {
     profile: "test",

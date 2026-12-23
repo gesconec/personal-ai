@@ -108,6 +108,7 @@ export const candidates = z.strictObject({
     .max(12),
 });
 export interface Provider {
+  nearest?: (m: Memory, query: number[]) => Promise<Map<string, number>>;
   profile?: string;
   embed?: (s: string, kind?: "query" | "passage") => Promise<number[]>;
   extract?: (s: string) => Promise<z.infer<typeof candidates>>;
@@ -288,6 +289,7 @@ export class Memory {
     route: string;
     sources: Row[];
     partial: string[];
+    vectorBackend?: string;
     total?: number;
   }> {
     const { query, mode, budget, filters } = search.parse(input);
@@ -300,6 +302,7 @@ export class Memory {
           : "mixed"
         : mode;
     const partial: string[] = [];
+    let vectorBackend: string | undefined;
     if (route === "none" || secret(query))
       return { route: "none", sources: [], partial };
     const scope = "m.active=1 AND m.private=0 AND m.created>=? AND m.created<?";
@@ -350,22 +353,32 @@ export class Memory {
       try {
         if (!this.ai.embed || secret(query)) throw Error();
         const q = unit(await this.ai.embed(query, "query"));
-        const scores = new Map<string, number>();
-        for (const c of await this.rows(
-          "SELECT c.id,c.vector FROM chunks c JOIN messages m USING(id) WHERE c.profile=? AND c.vector IS NOT NULL AND " +
-            scope,
-          this.ai.profile ?? "",
-          ...range,
-        )) {
-          const v = unit(JSON.parse(String(c.vector)));
-          if (q.length !== v.length) throw Error();
-          const score = q.reduce((sum, x, i) => sum + x * v[i], 0);
-          if (score > 0)
-            scores.set(
-              String(c.id),
-              Math.max(scores.get(String(c.id)) ?? 0, score),
-            );
+        let scores = new Map<string, number>();
+        if (this.ai.nearest && !filters.from && !filters.to) {
+          try {
+            scores = await this.ai.nearest(this, q);
+            if (scores.size) vectorBackend = "vectorize";
+          } catch {
+            partial.push("vectorize");
+          }
         }
+        if (!scores.size) vectorBackend = "sql";
+        if (!scores.size)
+          for (const c of await this.rows(
+            "SELECT c.id,c.vector FROM chunks c JOIN messages m USING(id) WHERE c.profile=? AND c.vector IS NOT NULL AND " +
+              scope,
+            this.ai.profile ?? "",
+            ...range,
+          )) {
+            const v = unit(JSON.parse(String(c.vector)));
+            if (q.length !== v.length) throw Error();
+            const score = q.reduce((sum, x, i) => sum + x * v[i], 0);
+            if (score > 0)
+              scores.set(
+                String(c.id),
+                Math.max(scores.get(String(c.id)) ?? 0, score),
+              );
+          }
         if (!scores.size) partial.push("empty_vector");
         channels.push(
           [...scores]
@@ -462,6 +475,7 @@ export class Memory {
       sources,
       ranked: pool.filter((id) => rows.some((r) => r.id === id)).slice(0, 20),
       partial: [...new Set(partial)],
+      vectorBackend,
     };
   }
   async chat(input: unknown) {

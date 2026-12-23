@@ -37,6 +37,7 @@ try {
     $hits = 0
     for ($i=0; $i -lt $samples.Count; $i++) {
         $result = Invoke-StagingRequest memory/search @{ query=$samples[$i][2]; mode='mixed' }
+        if ($result.vectorBackend -ne "vectorize") { throw "Vectorize not ready" }
         if ($result.partial.Count -gt 0) { throw 'Degraded retrieval' }
         if ($result.sources[0].id -eq $ids[$i]) { $hits++ }
     }
@@ -45,3 +46,4 @@ try {
 } finally {
     $auth.Clear()
 }
+
