@@ -29,7 +29,8 @@ export type ReminderPlanner = (input: {
   query: string;
   now: string;
   zone: string;
-}) => Promise<Draft | null>;
+  history: { kind: string; body: string }[];
+}) => Promise<Draft[] | null>;
 export const reminderRequest = (query: string) =>
   /^(?:пожалуйста[, ]+)?(?:поставь|создай|добавь|запланируй|назначь|установи|запиши|организуй)(?!\p{L})/iu.test(
     query,
@@ -88,23 +89,11 @@ export async function interpretReminder(
   query: string,
   now: number,
   zone: string,
-  planner?: ReminderPlanner,
 ): Promise<Draft | null> {
   const local = localClock(now, zone);
   const delay = query.match(
     /(?:через|\bin)\s+(\d{1,4})\s*(сек\p{L}*|мин\p{L}*|час\p{L}*|seconds?\b|minutes?\b|hours?\b)/iu,
   );
-  let model: Draft | null = null;
-  // A relative delay is resolved locally: the model round trip would eat
-  // most of a short interval like "in 15 seconds".
-  if (planner && !delay) {
-    try {
-      const parsed = await planner({ query, now: local, zone });
-      if (parsed) model = reminderDraft.parse(parsed);
-    } catch {
-      // Common date and time formats remain available without the model.
-    }
-  }
   const iso = query.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0];
   const dayWord = query.match(
     /послезавтра|завтра|сегодня|tomorrow|today|ხვალ|დღეს/iu,
@@ -138,6 +127,8 @@ export async function interpretReminder(
     const target = localClock(now + Number(delay[1]) * unit, zone, withSeconds);
     [date, clock] = target.split("T");
   }
+  // A named time without a date ("на 19:59") means today.
+  if (!date && clock) date = local.slice(0, 10);
   const explicitKind = /просто напомни|отдельн\p{L}* напоминан/iu.test(query)
     ? "reminder"
     : /^(?:пожалуйста[, ]+)?(?:создай|добавь|поставь)\s+задач|\b(?:add|create) (?:a )?task\b/iu.test(
@@ -149,7 +140,6 @@ export async function interpretReminder(
         : undefined;
   const kind =
     explicitKind ??
-    model?.kind ??
     (/встреч|календар|событи|meeting|event|შეხვედრ/iu.test(query)
       ? "event"
       : /задач|task|დავალებ/iu.test(query)
@@ -169,16 +159,46 @@ export async function interpretReminder(
     );
   const parsed = reminderDraft.safeParse({
     kind,
-    title:
-      model?.title ||
-      title
-        .replace(/\s{2,}/g, " ")
-        .trim()
-        .slice(0, 240),
-    date: date ?? model?.date ?? null,
-    time: clock ?? model?.time ?? null,
+    title: title
+      .replace(/\s{2,}/g, " ")
+      .trim()
+      .slice(0, 240),
+    date,
+    time: clock,
   });
   return parsed.success ? parsed.data : null;
+}
+
+export async function interpretReminders(
+  query: string,
+  now: number,
+  zone: string,
+  planner?: ReminderPlanner,
+  history: { kind: string; body: string }[] = [],
+): Promise<Draft[]> {
+  const local = localClock(now, zone);
+  const delay =
+    /(?:через|\bin)\s+\d{1,4}\s*(?:сек|мин|час|second|minute|hour)/iu.test(
+      query,
+    );
+  // Short relative delays are resolved locally: a model round trip would eat
+  // most of an interval like "in 15 seconds".
+  if (planner && !delay) {
+    try {
+      const items = await planner({ query, now: local, zone, history });
+      if (items && items.length) {
+        const valid = items
+          .map((item) => reminderDraft.safeParse(item))
+          .filter((r) => r.success)
+          .map((r) => r.data);
+        if (valid.length) return valid;
+      }
+    } catch {
+      // Common date and time formats remain available without the model.
+    }
+  }
+  const single = await interpretReminder(query, now, zone);
+  return single ? [single] : [];
 }
 
 const due = "json_extract(m.meta,'$.reminderDue')";

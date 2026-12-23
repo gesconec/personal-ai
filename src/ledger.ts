@@ -134,7 +134,8 @@ export type FinancePlanner = (input: {
   zone: string;
   accounts: { name: string; currency: string }[];
   categories: { in: string[]; out: string[] };
-}) => Promise<FinanceActionDraft | null>;
+  history: { kind: string; body: string }[];
+}) => Promise<FinanceActionDraft[] | null>;
 
 export function financeActionRequest(query: string) {
   if (/[?？]\s*$/.test(query)) return false;
@@ -263,48 +264,6 @@ function parseFinanceSegment(
   return parsed.success ? parsed.data : null;
 }
 
-export async function interpretFinanceAction(
-  query: string,
-  now: number,
-  zone: string,
-  accounts: { name: string; currency: string }[],
-  categories: { in: string[]; out: string[] },
-  planner?: FinancePlanner,
-): Promise<FinanceActionDraft | null> {
-  const text = query.normalize("NFKC");
-  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(
-    now,
-  );
-  const local = parseFinanceSegment(text, accounts, categories, today, null);
-  if (planner && (!local || (!local.currency && !local.account))) {
-    try {
-      const parsed = await planner({
-        query,
-        now: today,
-        zone,
-        accounts: accounts.map(({ name, currency }) => ({ name, currency })),
-        categories,
-      });
-      if (parsed) {
-        const model = financeActionDraft.parse(parsed);
-        if (!local) return model;
-        return financeActionDraft.parse({
-          amount: local.amount,
-          currency: local.currency ?? model.currency,
-          direction: local.direction,
-          account: local.account ?? model.account,
-          category: local.category ?? model.category,
-          note: model.note || local.note,
-          date: local.date ?? model.date,
-        });
-      }
-    } catch {
-      // Local parsing remains available without the model.
-    }
-  }
-  return local;
-}
-
 export async function interpretFinanceActions(
   query: string,
   now: number,
@@ -312,25 +271,40 @@ export async function interpretFinanceActions(
   accounts: { name: string; currency: string }[],
   categories: { in: string[]; out: string[] },
   planner?: FinancePlanner,
+  history: { kind: string; body: string }[] = [],
 ): Promise<FinanceActionDraft[]> {
   const text = query.normalize("NFKC");
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(
+    now,
+  );
+  if (planner) {
+    try {
+      const ops = await planner({
+        query,
+        now: today,
+        zone,
+        accounts: accounts.map(({ name, currency }) => ({ name, currency })),
+        categories,
+        history,
+      });
+      if (ops && ops.length) {
+        const valid = ops
+          .map((op) => financeActionDraft.safeParse(op))
+          .filter((r) => r.success)
+          .map((r) => r.data);
+        if (valid.length) return valid;
+      }
+    } catch {
+      // Local parsing remains available without the model.
+    }
+  }
   const segments = text
     .split(/\s+(?:и|and|плюс|plus)\s+|\s*[,;]\s*/iu)
     .filter((s) => /\d/.test(s));
   if (segments.length <= 1) {
-    const single = await interpretFinanceAction(
-      query,
-      now,
-      zone,
-      accounts,
-      categories,
-      planner,
-    );
+    const single = parseFinanceSegment(text, accounts, categories, today, null);
     return single ? [single] : [];
   }
-  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(
-    now,
-  );
   const drafts: FinanceActionDraft[] = [];
   let carry: { direction: "in" | "out"; currency: string | null } | null = null;
   for (const segment of segments) {

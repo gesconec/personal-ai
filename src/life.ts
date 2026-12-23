@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { photoDigest } from "./card.js";
 import {
-  interpretReminder,
+  interpretReminders,
   isReminderKind,
   reminderRequest,
   remindersForHome,
@@ -176,23 +176,31 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   );
   if (createReminder) {
     const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
-    let [existing] = await m.rows(
-      "SELECT id,body,meta,active FROM messages WHERE external_id=?",
-      "item." + key,
+    const drafts = await interpretReminders(
+      query,
+      m.now(),
+      timeZone,
+      m.ai.planReminder,
+      history.map((h) => ({ kind: String(h.kind), body: String(h.body) })),
     );
-    let message =
-      "Укажите дату и время в просьбе. Например, «Напомни завтра в 18:00 забрать заказ».";
-    if (!existing) {
-      const draft = await interpretReminder(
-        query,
-        m.now(),
-        timeZone,
-        m.ai.planReminder,
+    const lines: string[] = [];
+    for (let i = 0; i < drafts.length; i++) {
+      const draft = drafts[i];
+      const itemKey = i === 0 ? key : crypto.randomUUID();
+      if (!draft.date) {
+        lines.push(
+          `«${draft.title}»: укажите дату и время, например «завтра в 18:00».`,
+        );
+        continue;
+      }
+      let [existing] = await m.rows(
+        "SELECT id,body,meta,active FROM messages WHERE external_id=?",
+        "item." + itemKey,
       );
-      if (draft?.date) {
+      if (!existing) {
         try {
           const saved = (await life(m, "save", {
-            key,
+            key: itemKey,
             kind: draft.kind,
             body: draft.title,
             date: draft.date,
@@ -211,26 +219,35 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           if (error.code === 409)
             [existing] = await m.rows(
               "SELECT id,body,meta,active FROM messages WHERE external_id=?",
-              "item." + key,
+              "item." + itemKey,
             );
-          else
-            message =
-              "Это время уже прошло или недоступно в выбранном часовом поясе. Укажите другое время.";
+          else {
+            lines.push(
+              `«${draft.title}»: это время уже прошло или недоступно в выбранном часовом поясе. Укажите другое время.`,
+            );
+            continue;
+          }
         }
       }
+      if (existing?.active) {
+        const { meta } = format(existing);
+        const type = {
+          task: "Задачи",
+          event: "Календарь",
+          reminder: "Напоминания",
+        }[meta.kind as "task" | "event" | "reminder"];
+        lines.push(
+          `Добавлено в раздел «${type}». ${existing.body}\nНапомню ${meta.date.split("-").reverse().join(".")} в ${meta.time} (${meta.reminderZone}).`,
+        );
+      } else if (existing) {
+        lines.push(
+          "Это напоминание уже было создано. Его актуальную версию можно найти в соответствующем разделе.",
+        );
+      }
     }
-    if (existing?.active) {
-      const { meta } = format(existing);
-      const type = {
-        task: "Задачи",
-        event: "Календарь",
-        reminder: "Напоминания",
-      }[meta.kind as "task" | "event" | "reminder"];
-      message = `Добавлено в раздел «${type}». ${existing.body}\nНапомню ${meta.date.split("-").reverse().join(".")} в ${meta.time} (${meta.reminderZone}).`;
-    } else if (existing) {
-      message =
-        "Это напоминание уже было создано. Его актуальную версию можно найти в соответствующем разделе.";
-    }
+    const message = lines.length
+      ? lines.join("\n\n")
+      : "Укажите дату и время в просьбе. Например, «Напомни завтра в 18:00 забрать заказ».";
     return m.save(
       { key: ext + ".reply", body: message, private: true },
       null,
@@ -287,6 +304,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       balances,
       { in: book.in, out: book.out },
       m.ai.planFinance,
+      history.map((h) => ({ kind: String(h.kind), body: String(h.body) })),
     );
     if (!drafts.length)
       return say(

@@ -2399,6 +2399,90 @@ document.addEventListener(
   },
   { passive: true },
 );
+// Pull-to-refresh: pulling down from the very top reloads the current section.
+const pullEl = document.createElement("div");
+pullEl.id = "pull";
+pullEl.innerHTML =
+  '<svg aria-hidden="true"><use href="/icons.svg#rotate-ccw"></use></svg>';
+document.body.appendChild(pullEl);
+const pull = { active: false, x: 0, y: 0, dist: 0 };
+const PULL_READY = 70;
+const pullReset = () => {
+  pull.active = false;
+  pull.dist = 0;
+  pullEl.classList.remove("show", "ready");
+  pullEl.style.transform = "";
+};
+document.addEventListener(
+  "touchstart",
+  (e) => {
+    if (
+      e.touches.length !== 1 ||
+      window.scrollY > 0 ||
+      modal.open ||
+      pending ||
+      !document.querySelector("main")
+    ) {
+      pull.active = false;
+      return;
+    }
+    pull.active = true;
+    pull.x = e.touches[0].clientX;
+    pull.y = e.touches[0].clientY;
+    pull.dist = 0;
+  },
+  { passive: true },
+);
+document.addEventListener(
+  "touchmove",
+  (e) => {
+    if (!pull.active) return;
+    const t = e.touches[0];
+    const dx = t.clientX - pull.x;
+    const dy = t.clientY - pull.y;
+    if (window.scrollY > 0 || dy <= 0 || dy < Math.abs(dx)) {
+      pullReset();
+      return;
+    }
+    pull.dist = dy;
+    if (e.cancelable) e.preventDefault();
+    pullEl.classList.add("show");
+    pullEl.classList.toggle("ready", dy >= PULL_READY);
+    pullEl.style.transform =
+      "translate(-50%, " + Math.min(dy * 0.5, 56) + "px)";
+  },
+  { passive: false },
+);
+document.addEventListener(
+  "touchend",
+  async () => {
+    if (!pull.active) return;
+    const dist = pull.dist;
+    pullReset();
+    if (dist < PULL_READY || pending) return;
+    pending = true;
+    pullEl.classList.add("show", "loading");
+    pullEl.style.transform = "translate(-50%, 20px)";
+    try {
+      await load();
+      render();
+    } catch (e) {
+      error(e);
+    } finally {
+      pending = false;
+      pullReset();
+      pullEl.classList.remove("loading");
+    }
+  },
+  { passive: true },
+);
+document.addEventListener(
+  "touchcancel",
+  () => {
+    pullReset();
+  },
+  { passive: true },
+);
 modal.ondragstart = (e) => {
   const row = e.target.closest("[draggable=true]");
   if (row) e.dataTransfer.setData("text/plain", row.dataset.key);

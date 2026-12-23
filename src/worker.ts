@@ -83,23 +83,23 @@ export function deepseek(
   }
   return {
     planReminder: async (input) =>
-      reminderDraft
-        .nullable()
+      z
+        .object({ items: z.array(reminderDraft).max(8) })
         .parse(
           await ask(
-            "The user explicitly asked to create a reminder. Output a JSON object with kind, title, date, time. Choose task for a to-do to complete, event for a scheduled appointment or a request to put it on the calendar, and reminder for an alert only. Honor an explicit choice. Use a concise title in the user’s language. Resolve dates relative to the given local now and zone. Return date as YYYY-MM-DD or null if missing or ambiguous. Return time as HH:MM in 24-hour local time or null if no time was specified. For an ambiguous requested time set date to null. Never make up a date.",
+            'The owner asks to create reminders, calendar events or tasks. Understand the message regardless of word order, connectors (и/а/comma) or typos, and extract EVERY requested item. Output JSON {"items":[{kind,title,date,time},...]}. kind is task for a to-do, event for a calendar appointment, reminder for an alert only; honor an explicit choice. Use a concise title in the owner’s language, without the date/time words. Resolve dates relative to the given local now and zone; a named time without a date (e.g. «на 19:59») means today. Return date as YYYY-MM-DD or null only if truly ambiguous, time as HH:MM (or HH:MM:SS) or null if unspecified. Use the dialogue history to resolve references like «там же»/«ещё». Never invent a date. If nothing is requested return {"items":[]}.',
             input,
           ),
-        ),
+        ).items,
     planFinance: async (input) =>
-      financeActionDraft
-        .nullable()
+      z
+        .object({ operations: z.array(financeActionDraft).max(8) })
         .parse(
           await ask(
-            "The owner explicitly asked to record a finance entry. Output a JSON object with amount, currency, direction, account, category, note, date. amount is a positive decimal number. currency is a 3-letter code; infer it from words (лари=GEL, доллар=USD, рубль=RUB, евро=EUR) or from the chosen account. direction is in for income or out for an expense. account must exactly match one of the given account names, or null if none fits. category must be one of the given categories for that direction, or null. note is a short label in the owner’s language. date is YYYY-MM-DD or null for today. Never invent an account, an amount, or a currency. Return null if no amount is stated.",
+            'The owner asks to record finance entries. Understand the message regardless of word order, connectors (и/а/comma), typos or slang, and extract EVERY requested operation. Output JSON {"operations":[{amount,currency,direction,account,category,note,date},...]}. amount is a positive decimal number. currency is a 3-letter code inferred from words (лари=GEL, доллар=USD, рубль=RUB, евро=EUR) or from the account. direction is in for income, out for an expense. account must exactly match one of the given account names, or null if none is named. category must be one of the given categories for that direction, or null. note is a short label in the owner’s language. date is YYYY-MM-DD or null for today. Each amount belongs to the account named nearest to it. Use the dialogue history to resolve references like «туда же»/«ещё». Never invent an account, amount or currency. If no amount is stated return {"operations":[]}.',
             input,
           ),
-        ),
+        ).operations,
     respond: async (input) =>
       z
         .strictObject({

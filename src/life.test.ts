@@ -19,26 +19,32 @@ test("reminder requests create the selected section once and show their time on 
     {
       planReminder: async ({ query }) => {
         if (query.includes("выставка"))
-          return {
-            kind: "event",
-            title: "Выставка",
-            date: "2026-01-14",
-            time: "16:00",
-          };
+          return [
+            {
+              kind: "event",
+              title: "Выставка",
+              date: "2026-01-14",
+              time: "16:00",
+            },
+          ];
         if (query.includes("звонок"))
-          return {
-            kind: "event",
-            title: "Звонок",
-            date: "2026-01-14",
-            time: "17:00",
-          };
+          return [
+            {
+              kind: "task",
+              title: "Звонок",
+              date: "2026-01-14",
+              time: "17:00",
+            },
+          ];
         if (query.includes("заказ"))
-          return {
-            kind: "task",
-            title: "Забрать заказ",
-            date: "2026-01-13",
-            time: "01:00",
-          };
+          return [
+            {
+              kind: "reminder",
+              title: "Забрать заказ",
+              date: "2026-01-14",
+              time: "18:00",
+            },
+          ];
         return null;
       },
     },
@@ -428,6 +434,125 @@ test("a single message can record several finance operations to different accoun
   assert.equal(rows[0].wallet, "BOG");
   assert.equal(rows[1].minor, 4000);
   assert.equal(rows[1].wallet, "Наличные");
+});
+
+test("the model parses finance phrasing with any word order and connectors", async () => {
+  const memory = new Memory(
+    new Local(),
+    {
+      planFinance: async ({ query }) => {
+        if (query.includes("BOG") && query.includes("наличн"))
+          return [
+            {
+              amount: 103,
+              currency: "GEL",
+              direction: "in",
+              account: "BOG",
+              category: null,
+              note: "Доход",
+              date: null,
+            },
+            {
+              amount: 47,
+              currency: "GEL",
+              direction: "in",
+              account: "Наличные",
+              category: null,
+              note: "Доход",
+              date: null,
+            },
+          ];
+        return null;
+      },
+    },
+    () => Date.UTC(2026, 11, 5, 10),
+  );
+  const { post } = client(memory);
+  const book = await post("life/garage");
+  await post("life/book", {
+    key: id(),
+    version: book.bookVersion,
+    value: {
+      ...book.book,
+      assistantAccess: true,
+      openings: [
+        { name: "BOG", currency: "GEL", opening: 0 },
+        { name: "Наличные", currency: "GEL", opening: 0 },
+      ],
+    },
+  });
+  const reply = await post("life/talk", {
+    thread: id(),
+    key: id(),
+    query: "Добавь на наш счет BOG 103 лари а на наличные добевь 47 лари",
+  });
+  const body = (await post("life/versions", { id: reply.id }))[0].body;
+  assert.match(body, /\+103\.00 GEL/);
+  assert.match(body, /\+47\.00 GEL/);
+  const rows = await memory.rows(
+    "SELECT json_extract(meta,'$.minor') AS minor,json_extract(meta,'$.wallet') AS wallet FROM messages WHERE active=1 AND json_extract(meta,'$.kind')='finance' ORDER BY rowid",
+  );
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].minor, 10300);
+  assert.equal(rows[0].wallet, "BOG");
+  assert.equal(rows[1].minor, 4700);
+  assert.equal(rows[1].wallet, "Наличные");
+});
+
+test("the model creates several reminders and events from one message", async () => {
+  const memory = new Memory(
+    new Local(),
+    {
+      planReminder: async ({ query }) => {
+        if (query.includes("19:59") && query.includes("календар"))
+          return [
+            {
+              kind: "reminder",
+              title: "Позвонить",
+              date: "2026-12-05",
+              time: "19:59",
+            },
+            {
+              kind: "event",
+              title: "Встреча",
+              date: "2026-12-10",
+              time: "12:00",
+            },
+          ];
+        return null;
+      },
+    },
+    () => Date.UTC(2026, 11, 5, 10),
+  );
+  const { post } = client(memory);
+  const reply = await post("life/talk", {
+    thread: id(),
+    key: id(),
+    query:
+      "Создай напоминание на 19:59 и добавь в календарь встречу 10 декабря",
+    zone: "UTC",
+  });
+  const body = (await post("life/versions", { id: reply.id }))[0].body;
+  assert.match(body, /Напоминания/);
+  assert.match(body, /Календарь/);
+  const home = await post("life/list", { section: "home" });
+  assert.equal(home.notifications.length, 2);
+});
+
+test("a named time without a date is scheduled for today", async () => {
+  const memory = new Memory(new Local(), {}, () => Date.UTC(2026, 11, 5, 10));
+  const { post } = client(memory);
+  const reply = await post("life/talk", {
+    thread: id(),
+    key: id(),
+    query: "Напомни в 19:59 проверить чайник",
+    zone: "UTC",
+  });
+  const body = (await post("life/versions", { id: reply.id }))[0].body;
+  assert.match(body, /05\.12\.2026/);
+  assert.match(body, /19:59/);
+  const home = await post("life/list", { section: "home" });
+  assert.equal(home.notifications[0].due, Date.UTC(2026, 11, 5, 19, 59));
 });
 
 test("Telegram accepts only authenticated owner DMs and records one reply on redelivery", async () => {
