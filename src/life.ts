@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { filters, garage, ledger } from "./ledger.js";
+import { filters, garage, ledger, saveBook } from "./ledger.js";
 import {
   Memory,
   Failure,
@@ -66,12 +66,18 @@ const item = z.strictObject({
   mileage: z.number().int().min(0).max(99999999).optional(),
   vehicle: uuid.optional(),
   wallet: z.string().trim().min(1).max(64).optional(),
+  toWallet: z.string().trim().min(1).max(64).optional(),
+  service: z.boolean().optional(),
+  intervalKm: z.number().int().positive().max(9999999).optional(),
+  intervalMonths: z.number().int().positive().max(600).optional(),
+  scheduled: z.boolean().optional(),
   plate: z.string().trim().max(32).optional(),
   year: z.number().int().min(1886).max(2100).optional(),
   former: z.boolean().optional(),
   progress: z.number().int().min(0).max(100).optional(),
 });
-const project = "owner_id='local' AND external_id NOT LIKE 'smoke-e5-%'";
+const project =
+  "owner_id='local' AND external_id NOT LIKE 'smoke-e5-%' AND coalesce(json_extract(meta,'$.kind'),'')<>'book'";
 const fields = "id,body,created,private,revision,active,meta";
 const format = (r: Row) => ({
   ...r,
@@ -263,6 +269,8 @@ export async function life(
         next: entries.length > 80 ? entries[79].cursor : null,
       };
     }
+    case "book":
+      return saveBook(m, data);
     case "garage": {
       z.strictObject({}).parse(data);
       return garage(m);
@@ -313,7 +321,7 @@ export async function life(
       );
       return {
         items: rows.slice(0, 80).map(format),
-        ...(section === "car" ? await garage(m) : {}),
+        ...(section === "car" || section === "home" ? await garage(m) : {}),
         next: rows.length > 80 ? rows[79].cursor : null,
         settings: parseSettings(saved),
         version: saved?.id ?? null,
@@ -365,11 +373,51 @@ export async function life(
         share,
         ...meta
       } = item.parse(data);
-      if (meta.kind === "finance" && (!meta.minor || !meta.currency))
+      if (
+        meta.kind === "finance" &&
+        (meta.minor == null || (!meta.minor && !meta.service) || !meta.currency)
+      )
         throw new Failure(400);
+      if (meta.service && (!meta.vehicle || !meta.date || !meta.folder?.trim()))
+        throw new Failure(400);
+      if ((meta.intervalMonths || meta.intervalKm) && !meta.service)
+        throw new Failure(400);
+      if (meta.intervalKm && meta.mileage == null) throw new Failure(400);
+      if (
+        meta.scheduled &&
+        (!meta.date || meta.vehicle || Number(meta.minor) >= 0)
+      )
+        throw new Failure(400);
+      if (meta.toWallet) {
+        if (
+          !meta.wallet ||
+          meta.wallet === meta.toWallet ||
+          meta.scheduled ||
+          meta.vehicle ||
+          meta.folder ||
+          Number(meta.minor) >= 0 ||
+          !hidden
+        )
+          throw new Failure(400);
+        const { balances } = await garage(m);
+        if (
+          ![meta.wallet, meta.toWallet].every((name) =>
+            balances.some(
+              (b) => b.name === name && b.currency === meta.currency,
+            ),
+          )
+        )
+          throw new Failure(400);
+      }
       if (
         meta.kind !== "finance" &&
-        (meta.vehicle || meta.wallet || meta.minor != null || meta.currency)
+        (meta.vehicle ||
+          meta.wallet ||
+          meta.minor != null ||
+          meta.currency ||
+          meta.scheduled ||
+          meta.service ||
+          meta.toWallet)
       )
         throw new Failure(400);
       if (meta.kind !== "car" && (meta.plate || meta.year || meta.former))

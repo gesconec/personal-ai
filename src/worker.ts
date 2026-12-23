@@ -245,7 +245,7 @@ export async function handle(
       if (
         (
           await memory.rows(
-            "SELECT id FROM messages WHERE id=? AND json_extract(meta,'$.kind') IN ('car','finance')",
+            "SELECT id FROM messages WHERE id=? AND json_extract(meta,'$.kind') IN ('car','finance','book')",
             id,
           )
         ).length

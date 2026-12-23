@@ -421,15 +421,344 @@ header {
   min-width: 0;
   font-variant-numeric: tabular-nums;
 }
-.finances .balance:only-child {
-  grid-column: 1/-1;
+.finance-actions {
+  margin: -10px 0 12px;
+  gap: 4px;
+}
+.finance-actions button {
+  font-size: 14px;
+  padding: 9px 12px;
+  background: var(--card);
+  gap: 7px;
+  border: 1px solid var(--line);
+}
+.finance-actions button:hover,
+.account:hover {
+  background: var(--tint);
+}
+.finance-actions svg {
+  color: var(--accent);
+  width: 17px;
+}
+.accountstrip {
+  display: flex;
+  gap: 10px;
+  overflow: auto;
+  padding: 2px 0 8px;
+}
+.account {
+  flex: none;
+  background: var(--card);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 1px;
+  min-width: 135px;
+  justify-content: start;
+  max-width: 80%;
+  overflow-wrap: anywhere;
+}
+.filters {
+  margin: 8px 0 16px;
+}
+.filters summary {
+  color: var(--accent);
+  cursor: pointer;
+  font-weight: 550;
+  font-size: 14px;
+}
+.filters form {
+  margin: 14px 0;
+}
+.charts {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.flowtabs,
+.quickcash {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 12px;
+}
+.flowtabs {
+  padding: 5px;
+  border-radius: 17px;
+  background: var(--bg);
+}
+.flow {
+  display: grid;
+  gap: 2px;
+  text-align: center;
+  color: var(--soft);
+  padding: 9px 4px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.flow b {
+  font-size: clamp(15px, 3.8vw, 22px);
+  letter-spacing: -0.4px;
+}
+.flow.current {
+  background: var(--card);
+  box-shadow: 0 2px 8px #23233a12;
+  color: var(--ink);
+  font-weight: 600;
+}
+.breakdown {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 20px 0;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.dial {
+  position: relative;
+  flex: 0 1 334px;
+  max-width: 100%;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+}
+.preset {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  padding: 0;
+  z-index: 1;
+  border: 1px solid var(--line);
+}
+.preset:active {
+  transform: translate(-50%, -50%) scale(0.96);
+}
+.preset .badge {
+  border-radius: 50%;
+  width: 40px;
+  height: 40px;
+  font-size: 20px;
+  background: var(--bg);
+  font-weight: 600;
+}
+.preset:hover .badge {
+  background: var(--selected);
+}
+.pos0 {
+  top: 7%;
+  left: 50%;
+}
+.pos1 {
+  top: 19.6%;
+  left: 80.4%;
+}
+.pos2 {
+  top: 50%;
+  left: 93%;
+}
+.pos3 {
+  top: 80.4%;
+  left: 80.4%;
+}
+.pos4 {
+  top: 93%;
+  left: 50%;
+}
+.pos5 {
+  top: 80.4%;
+  left: 19.6%;
+}
+.pos6 {
+  top: 50%;
+  left: 7%;
+}
+.pos7 {
+  top: 19.6%;
+  left: 19.6%;
+}
+.wheel {
+  position: relative;
+  width: 72%;
+  max-width: 100%;
+}
+.wheel svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  transform: rotate(-90deg);
+  stroke-width: 14;
+  stroke-linecap: butt;
+}
+.wheel circle.track {
+  stroke: var(--muted);
+}
+.wheel circle[data-act] {
+  cursor: pointer;
+  transition: stroke-width 0.15s;
+}
+.wheel circle[data-act]:hover,
+.wheel .chosen {
+  stroke-width: 18;
+}
+.wheel > div {
+  position: absolute;
+  inset: 16%;
+  display: grid;
+  align-content: center;
+  pointer-events: none;
+  text-align: center;
 }
 .card.balance h2 {
-  font-size: 30px;
-  margin: 6px 0 16px;
-  letter-spacing: -1px;
+  font-size: 22px;
+  letter-spacing: -0.7px;
+  margin: 3px 0 0;
 }
-.balance .two > div,
+.portions {
+  flex: 1 1 295px;
+  min-width: 0;
+  max-height: 335px;
+  overflow: auto;
+}
+.portions p {
+  text-align: center;
+}
+.portion {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 10px 32px minmax(0, 1fr) auto auto;
+  gap: 9px;
+  align-items: center;
+  padding: 9px 7px;
+  font-size: 14px;
+}
+.portion svg {
+  width: 10px;
+  height: 10px;
+}
+.portion b {
+  max-width: 150px;
+  text-align: right;
+}
+.portion.chosen {
+  background: var(--tint);
+}
+.badge {
+  display: inline-grid;
+  place-items: center;
+  background: var(--muted);
+  border-radius: 11px;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  font-size: 17px;
+}
+.rowwrap .badge {
+  flex: none;
+  margin-right: 6px;
+}
+.quickcash {
+  gap: 12px;
+  margin: 0;
+}
+.quickcash button {
+  font-size: 16px;
+  color: white;
+  font-weight: 600;
+  padding: 13px;
+}
+.outgo {
+  background: #bd4056;
+}
+.earn {
+  background: #108063;
+}
+.quickcash button:hover {
+  filter: brightness(1.1);
+}
+.bars {
+  display: flex;
+  gap: 4px;
+  margin: 12px 0;
+}
+.bars button {
+  display: grid;
+  flex: 1;
+  justify-items: center;
+  padding: 4px;
+  min-width: 0;
+}
+.bars svg {
+  width: 40px;
+  height: 100px;
+  max-width: 100%;
+}
+.inlineform {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  margin: 16px 0;
+}
+.inlineform label {
+  flex: 1;
+  min-width: 0;
+}
+.inlineform input {
+  width: 100%;
+  min-width: 0;
+}
+.notices h3 {
+  margin-top: 12px;
+  font-size: 15px;
+}
+.reminder {
+  display: grid;
+  justify-content: start;
+  width: 100%;
+  padding: 10px 8px;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+.reminder span {
+  font-size: 14px;
+}
+@media (max-width: 540px) {
+  .finance-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .finance-actions button {
+    padding: 8px;
+  }
+  .breakdown {
+    gap: 8px;
+    padding: 12px 0;
+  }
+  .dial {
+    flex-basis: 280px;
+  }
+  .preset .badge {
+    width: 37px;
+    height: 37px;
+    font-size: 18px;
+  }
+  .card.balance h2 {
+    font-size: 18px;
+  }
+  .portion {
+    padding: 6px 1px;
+    gap: 5px;
+    font-size: 13px;
+  }
+  .portion b {
+    max-width: 103px;
+  }
+  .bars button {
+    padding: 3px 0;
+  }
+  .bars svg {
+    width: 32px;
+  }
+}
 .reading {
   background: var(--bg);
   padding: 12px 15px;
@@ -437,7 +766,6 @@ header {
   display: grid;
   gap: 4px;
 }
-.balance .two b,
 .reading b {
   font-size: 18px;
 }
@@ -448,13 +776,6 @@ header {
   cursor: pointer;
   color: var(--accent);
   font-weight: 550;
-}
-.balance details .between {
-  margin: 12px 0 0;
-  gap: 8px;
-}
-.balance progress {
-  height: 9px;
 }
 .credit {
   color: #11805f;

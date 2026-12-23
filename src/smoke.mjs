@@ -74,6 +74,49 @@ try {
   });
   assert.equal(report.cars[0].odometer, 1400);
   assert.equal(report.totals[0].spent, 1234);
+  await call("life/book", {
+    key: crypto.randomUUID(),
+    version: null,
+    value: {
+      ...report.book,
+      openings: ["A", "B"].map((name) => ({
+        name,
+        currency: "GEL",
+        opening: 1000,
+      })),
+    },
+  });
+  await call("life/save", {
+    key: crypto.randomUUID(),
+    private: true,
+    kind: "finance",
+    body: "Перевод",
+    wallet: "A",
+    toWallet: "B",
+    currency: "GEL",
+    minor: -100,
+  });
+  const free = await call("life/save", {
+    key: crypto.randomUUID(),
+    private: true,
+    kind: "finance",
+    body: "ТО",
+    folder: "Ремонт",
+    vehicle: car.id,
+    service: true,
+    minor: 0,
+    currency: "GEL",
+    date: "2026-01-31",
+    intervalMonths: 1,
+  });
+  const after = await call("life/list", { section: "finance" });
+  assert.deepEqual(
+    after.balances.map((b) => b.balance),
+    [900, 1100],
+  );
+  assert.equal(after.cars[0].maintenance[0].dueDate, "2026-02-28");
+  assert.equal(after.totals[0].spent, 1234);
+  await call("life/delete", { id: free.id });
   await call("life/delete", { id: expense.id });
   await call("life/delete", { id: car.id });
   assert.equal((await call("life/garage", {})).cars.length, 0);

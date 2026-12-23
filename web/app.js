@@ -1,3 +1,4 @@
+import { financeCharts, badge } from "./finance.js";
 const $ = (sel) => document.querySelector(sel);
 const root = $("#root"),
   modal = $("#modal");
@@ -181,7 +182,7 @@ async function api(path, body = {}) {
       {
         400: "Проверьте заполненные поля.",
         409: "Запись уже изменилась. Обновите страницу.",
-        423: "К машине привязаны расходы. Отметьте её как прежнюю или сначала отвяжите расходы.",
+        423: "В истории машины есть расходы или обслуживание. Можно отметить её как прежнюю.",
         422: "Похоже, текст содержит секрет. Уберите его из сообщения.",
       }[response.status] || "Не удалось выполнить запрос. Попробуйте ещё раз.",
     );
@@ -268,7 +269,11 @@ function describe(r) {
   const m = r.meta;
   return [
     m.folder !== title(r) && m.folder,
-    m.wallet,
+    m.scheduled && "Плановый платёж",
+    m.service && (m.minor ? "Обслуживание" : "Обслуживание без оплаты"),
+    m.intervalMonths && "Каждые " + m.intervalMonths + " мес.",
+    m.intervalKm && "Каждые " + m.intervalKm + " км",
+    m.toWallet ? m.wallet + " → " + m.toWallet : m.wallet,
     m.vehicle && accounts.cars?.find((c) => c.vehicle === m.vehicle)?.label,
     m.year,
     m.plate,
@@ -318,7 +323,8 @@ function record(r) {
       ? '<span class="price ' +
         (m.minor > 0 ? "credit" : "") +
         '">' +
-        esc(money(m.minor, m.currency)) +
+        (m.toWallet ? "↔ " : "") +
+        esc(money(m.toWallet ? Math.abs(m.minor) : m.minor, m.currency)) +
         "</span>"
       : "") +
     "</div>"
@@ -369,7 +375,9 @@ function home() {
     greeting +
     "</h1>" +
     btn("page:chat", "Спросить ассистента", "sparkles") +
-    '</section><div class="between section"><h2>Мой день</h2>' +
+    "</section>" +
+    reminders(true) +
+    '<div class="between section"><h2>Мой день</h2>' +
     btn("widgets", "Настроить", "sliders-horizontal", "link") +
     '</div><div class="grid">' +
     pref.widgets
@@ -431,10 +439,78 @@ function carOptions(selected) {
     selected,
   );
 }
+let chartFlow = "out";
+function maintenanceLines(car) {
+  return car.maintenance
+    .map((s) => {
+      const km =
+        s.targetMileage == null ? null : s.targetMileage - car.odometer;
+      const due =
+        (s.dueDate && s.dueDate <= localDay()) || (km != null && km <= 0);
+      const parts = [
+        s.dueDate?.split("-").reverse().join("."),
+        km != null
+          ? s.targetMileage.toLocaleString("ru") +
+            " км" +
+            (km > 0 ? " (ещё " + km.toLocaleString("ru") + ")" : "")
+          : "",
+      ].filter(Boolean);
+      return btn(
+        "source:" + s.id,
+        "<b>" +
+          esc(s.category) +
+          "</b><span>" +
+          (due ? "Пора пройти ТО · " : "Следующее ТО · ") +
+          esc(parts.join(" или ")) +
+          "</span>",
+        "",
+        "reminder" + (due ? " debit" : ""),
+      );
+    })
+    .join("");
+}
+function reminders(homePage = false) {
+  const service = homePage
+    ? (accounts.cars || [])
+        .filter((c) => !c.former && c.maintenance.length)
+        .map((c) => "<h3>" + esc(c.label) + "</h3>" + maintenanceLines(c))
+        .join("")
+    : "";
+  const payments = (accounts.payments || [])
+    .map((p) =>
+      btn(
+        "source:" + p.id,
+        "<b>" +
+          esc(p.label) +
+          " · " +
+          esc(money(-p.minor, p.currency)) +
+          "</b><span>" +
+          (p.date < localDay()
+            ? "Просрочено"
+            : p.date === localDay()
+              ? "Сегодня"
+              : "К оплате") +
+          " · " +
+          p.date.split("-").reverse().join(".") +
+          "</span>",
+        "",
+        "reminder" + (p.date <= localDay() ? " debit" : ""),
+      ),
+    )
+    .join("");
+  return service || payments
+    ? '<section class="card section notices"><h2>Напоминания</h2>' +
+        payments +
+        service +
+        "</section>"
+    : "";
+}
 function finances(list) {
-  const { totals = [], expenses = [], cars = [], wallets = [] } = accounts;
+  const { cars, wallets, balances } = accounts;
   const filters =
-    '<form id="ledger" class="ledger">' +
+    '<details class="filters" ' +
+    (selection.month || selection.wallet || selection.vehicle ? "open" : "") +
+    '><summary>Период, счёт и автомобиль</summary><form id="ledger" class="ledger">' +
     field("Месяц", "month", selection.month, "month") +
     '<label>Счёт<select name="wallet">' +
     options(
@@ -447,68 +523,124 @@ function finances(list) {
       [["", "Все операции"], ...cars.map((c) => [c.vehicle, c.label])],
       selection.vehicle,
     ) +
-    "</select></label>" +
-    '<button class="primary">Показать</button>' +
+    '</select></label><button class="primary">Показать</button>' +
     btn("clear", "Сбросить", "", "link") +
-    "</form>";
-  const summary = totals
-    .map((t) => {
-      const moneyFor = (v) => esc(money(v, t.currency));
-      const categories = expenses.filter((e) => e.currency === t.currency);
-      return (
-        '<section class="card balance"><div class="between"><small>Итог за период · ' +
-        t.currency +
-        "</small><small>Операций · " +
-        t.entries +
-        "</small></div><h2>" +
-        moneyFor(t.income - t.spent) +
-        '</h2><div class="two"><div><small>Доходы</small><b class="credit">' +
-        moneyFor(t.income) +
-        '</b></div><div><small>Расходы</small><b class="debit">' +
-        moneyFor(t.spent) +
-        "</b></div></div>" +
-        (categories.length
-          ? "<details><summary>Расходы по категориям</summary>" +
-            categories
-              .map(
-                (c) =>
-                  '<div class="between"><span>' +
-                  esc(c.category) +
-                  "</span><b>" +
-                  moneyFor(c.spent) +
-                  '</b></div><progress max="' +
-                  t.spent +
-                  '" value="' +
-                  c.spent +
-                  '"></progress>',
-              )
-              .join("") +
-            "</details>"
-          : "") +
-        "</section>"
-      );
-    })
-    .join("");
-  const active = Object.keys(selection).length > 0;
+    "</form></details>";
+  const summary = financeCharts({
+    accounts,
+    selection,
+    flow: chartFlow,
+    day: localDay(),
+    esc,
+    money,
+    btn,
+  });
+  const actions =
+    '<div class="flex wrap finance-actions">' +
+    btn("categories:out", "Категории", "grid-2x2") +
+    btn("wallets", "Счета", "wallet") +
+    btn("entry:transfer", "Перевод", "arrow-right") +
+    btn("entry:plan", "Платёж", "calendar-plus") +
+    "</div>";
+  const strip = balances.length
+    ? '<div class="accountstrip">' +
+      balances
+        .map((b, i) =>
+          btn(
+            "balance:" + i,
+            "<small>" +
+              esc(b.name) +
+              " · остаток</small><b>" +
+              esc(money(b.balance, b.currency)) +
+              "</b>",
+            "",
+            "account",
+          ),
+        )
+        .join("") +
+      "</div>"
+    : "";
   return (
-    heading(
-      "Финансы",
-      btn("new:finance", "Добавить операцию", "plus", "primary"),
-    ) +
+    heading("Финансы", btn("new:finance", "Операция", "plus", "primary")) +
+    actions +
+    strip +
     filters +
     (selection.vehicle
       ? btn("page:car", "В гараж", "arrow-left", "link")
       : "") +
-    (summary ? '<div class="grid finances">' + summary + "</div>" : "") +
-    '<div class="between section"><h2>' +
-    (selection.vehicle ? "История расходов на авто" : "Операции") +
-    "</h2></div>" +
+    '<div class="charts">' +
+    summary +
+    "</div>" +
+    reminders() +
+    '<div class="between section" id="operations"><h2>' +
+    (selection.category
+      ? esc(selection.category)
+      : selection.vehicle
+        ? "Расходы и обслуживание"
+        : "Операции") +
+    "</h2>" +
+    (selection.category ? btn("unslice", "Все операции", "x", "link") : "") +
+    "</div>" +
     (list.length
       ? cards(list)
       : '<div class="card">' +
-        (active ? "Нет операций по этому фильтру." : empty("finance")) +
+        (Object.keys(selection).length
+          ? "Нет операций по этому фильтру."
+          : empty("finance")) +
         "</div>")
   );
+}
+function categories(flow) {
+  const labels = accounts.book[flow];
+  const tab = (code, title) =>
+    btn(
+      "categories:" + code,
+      title,
+      "",
+      "flow" + (code === flow ? " current" : ""),
+    );
+  popup(
+    "Категории",
+    `<div class="flowtabs">${tab("out", "Расходы")}${tab("in", "Доходы")}</div>
+ <form id="category" data-flow="${flow}" class="inlineform">${field("Название", "label", "", "text", 'required maxlength="80" placeholder="Новая категория"')}<button class="primary">Добавить</button></form>
+ <small>Удаление из списка сохранит операции и отчёты.</small>
+ ${labels.map((name, i) => '<div class="rowwrap">' + badge(name) + '<span class="paper">' + esc(name) + "</span>" + icon("removeCategory:" + flow + ":" + i, "trash-2", "Удалить «" + name + "»") + "</div>").join("")}
+ ${btn("standard:" + flow, "Вернуть стандартные", "rotate-ccw", "link")}`,
+  );
+  modal.scrollTop = 0;
+}
+function wallets(index) {
+  const current = accounts.balances[index];
+  popup(
+    "Счета",
+    `<form id="wallet" class="stack">
+ ${field("Название счёта", "name", current?.name, "text", 'required maxlength="64" placeholder="Наличные или карта" ' + (current ? "readonly" : ""))}
+ <div class="two">${field("Начальный остаток", "opening", current ? (current.opening / 100).toFixed(2) : "0", "text", 'required maxlength="16" inputmode="decimal"')}
+ ${field("Валюта", "currency", current?.currency || "GEL", "text", 'required pattern="[A-Za-z]{3}" maxlength="3" ' + (current ? "readonly" : ""))}</div>
+ <button class="primary">${current ? "Сохранить остаток" : "Добавить счёт"}</button>
+ ${current ? btn("wallets", "Новый счёт", "plus", "link") : ""}</form>
+ <small>Начальный остаток учитывается до всех операций и не попадает в доходы.</small>
+ ${accounts.balances.map((b, i) => '<div class="rowwrap"><span class="paper">' + esc(b.name) + "</span><b>" + esc(money(b.balance, b.currency)) + "</b>" + icon("wallets:" + i, "pencil", "Начальный остаток") + "</div>").join("")}`,
+  );
+  modal.scrollTop = 0;
+}
+async function updateBook(changes) {
+  const value = { ...accounts.book, ...changes };
+  if (JSON.stringify(value).length > 12000)
+    throw Error("Слишком много категорий или счетов.");
+  await api("book", { key: id(), version: accounts.bookVersion, value });
+  await load();
+  render();
+}
+const foldName = (s) => s.normalize("NFKC").toLowerCase();
+function parseMoney(raw) {
+  const value = raw.trim().replace(",", ".");
+  if (!/^-?\d{1,11}(\.\d{1,2})?$/.test(value))
+    throw Error("Введите сумму с точностью до сотых.");
+  const [units, part = ""] = value.replace("-", "").split(".");
+  const cents = Number(units) * 100 + Number(part.padEnd(2, "0"));
+  if (cents > 1e12) throw Error("Сумма превышает 10 миллиардов.");
+  return value.startsWith("-") ? -cents : cents;
 }
 function garage(list) {
   const contents = list
@@ -552,8 +684,10 @@ function garage(list) {
               )
               .join("")
           : "<small>Расходов пока нет</small>") +
+        (car ? maintenanceLines(car) : "") +
         '<div class="flex wrap section">' +
         btn("cost:" + r.id, "Расход", "plus", "primary") +
+        btn("service:" + r.id, "ТО", "settings-2", "link", "Обслуживание") +
         btn("expenses:" + r.id, "История", "history", "link") +
         icon("edit:" + r.id, "pencil", "Изменить автомобиль") +
         "</div></section>"
@@ -812,122 +946,147 @@ function popup(label, content) {
     '<div class="err" role="alert"></div>';
   if (!modal.open) modal.showModal();
 }
-async function financeEditor(r, vehicle) {
-  const a = r?.meta || {};
+async function financeEditor(r, vehicle, mode = "out", preset = {}) {
+  const a = r?.meta || preset;
   Object.assign(accounts, await api("garage"));
   const linked = r ? a.vehicle : vehicle || selection.vehicle;
+  const original = a.toWallet
+    ? "transfer"
+    : a.scheduled
+      ? "plan"
+      : a.service
+        ? "service"
+        : a.minor > 0
+          ? "in"
+          : mode;
+  const initial = a.wallet || (!r && selection.wallet) || (r ? "" : "Наличные");
+  const currency =
+    a.currency ||
+    accounts.balances.find((b) => b.name === initial)?.currency ||
+    "GEL";
   const choices = (name, items) =>
     '<datalist id="' +
     name +
     '">' +
     items.map((t) => '<option value="' + esc(t) + '"></option>').join("") +
     "</datalist>";
-  const categories = [
-    "Топливо",
-    "Замена масла",
-    "Ремонт",
-    "Запчасти",
-    "Страхование",
-    "Техосмотр",
-    "Парковка",
-    "Продукты",
-    "Жильё",
-    "Транспорт",
-    "Здоровье",
-    "Зарплата",
-    "Другое",
+  const types = [
+    ["out", "Расход"],
+    ["in", "Доход"],
+    ["transfer", "Перевод"],
+    ["plan", "Плановый платёж"],
+    ["service", "Обслуживание"],
   ];
   popup(
     r
       ? "Изменить операцию"
-      : linked
-        ? "Расход на автомобиль"
-        : "Новая операция",
-    '<form id="edit" class="stack" data-kind="finance" data-id="' +
-      (r?.id || "") +
-      '" data-key="' +
-      id() +
-      '">' +
-      '<div class="two"><label>Тип операции<select name="direction">' +
-      options(
-        [
-          ["out", "Расход"],
-          ["in", "Доход"],
-        ],
-        a.minor > 0 ? "in" : "out",
-      ) +
-      "</select></label>" +
-      field("Дата", "date", a.date || localDay(), "date", "required") +
-      '</div><div class="two">' +
-      field(
-        "Сумма",
-        "amount",
-        a.minor ? (Math.abs(a.minor) / 100).toFixed(2) : "",
-        "text",
-        'required inputmode="decimal" maxlength="14" placeholder="0,00" autofocus',
-      ) +
-      field(
-        "Валюта",
-        "currency",
-        a.currency || "GEL",
-        "text",
-        'required list="currencies" pattern="[A-Za-z]{3}" maxlength="3"',
-      ) +
-      "</div>" +
-      choices("currencies", ["GEL", "USD", "EUR", "RUB"]) +
-      '<div class="two">' +
-      field(
-        "Счёт или кошелёк",
-        "wallet",
-        a.wallet || (!r && selection.wallet) || "",
-        "text",
-        'list="wallets" maxlength="64" placeholder="Наличные"',
-      ) +
-      field(
-        "Категория",
-        "folder",
-        a.folder,
-        "text",
-        'list="categories" maxlength="80" placeholder="Другое"',
-      ) +
-      "</div>" +
-      choices("wallets", [
-        ...new Set([...accounts.wallets, "Наличные", "Карта"]),
-      ]) +
-      choices("categories", categories) +
-      '<div class="two" id="linked"><label>Автомобиль<select name="vehicle">' +
-      carOptions(linked) +
-      "</select></label>" +
-      field(
-        "Пробег, км",
-        "mileage",
-        a.mileage,
-        "number",
-        'min="0" max="99999999"',
-      ) +
-      "</div>" +
-      '<label>Комментарий<textarea name="body" maxlength="10000" rows="2" placeholder="Что оплатили или за что получили деньги?">' +
-      esc(r?.body) +
-      "</textarea></label>" +
-      check("Личная запись, скрыть от ИИ", "private", r ? r.private : true) +
-      '<button class="primary">Сохранить</button></form>',
+      : original === "service"
+        ? "Обслуживание авто"
+        : linked && original === "out"
+          ? "Расход на автомобиль"
+          : "Новая операция",
+    `<form id="edit" class="stack" data-kind="finance" data-id="${r?.id || ""}" data-key="${id()}">
+ <div class="two"><label>Тип операции<select name="direction">${options(types, original)}</select></label>
+ ${field("Дата", "date", a.date || localDay(), "date", "required")}</div>
+ <div class="two">${field("Сумма", "amount", a.minor != null ? (Math.abs(a.minor) / 100).toFixed(2) : "", "text", 'required inputmode="decimal" maxlength="14" placeholder="0,00" autofocus')}
+ ${field("Валюта", "currency", currency, "text", 'required list="currencies" pattern="[A-Za-z]{3}" maxlength="3"')}</div>
+ ${choices("currencies", [...new Set(["GEL", "USD", "EUR", "RUB", ...accounts.balances.map((b) => b.currency)])])}
+ <div class="two" id="regular">
+ ${field("Счёт или кошелёк", "wallet", initial, "text", 'list="wallets" maxlength="64" placeholder="Наличные"')}
+ <label>Категория<select name="folder"></select></label></div>
+ ${choices("wallets", [...new Set([...accounts.wallets, "Наличные", "Карта"])])}
+ <div class="two" id="move"><label>Откуда<select name="source" required></select></label><label>Куда<select name="toWallet" required></select></label></div>
+ <small id="hint"></small>
+ <div class="two" id="linked"><label>Автомобиль<select name="vehicle">${carOptions(linked)}</select></label>
+ ${field("Пробег, км", "mileage", a.mileage, "number", 'min="0" max="99999999"')}</div>
+ <div id="interval"><small>Периодичность ТО по этой категории</small><div class="two">
+ ${field("Через месяцев", "intervalMonths", a.intervalMonths, "number", 'min="1" max="600"')}
+ ${field("Через км", "intervalKm", a.intervalKm, "number", 'min="1" max="9999999"')}</div></div>
+ <label>Комментарий<textarea name="body" maxlength="10000" rows="2" placeholder="Детали операции">${esc(r?.body)}</textarea></label>
+ ${check("Личная запись, скрыть от ИИ", "private", r ? r.private : true)}
+ <button class="primary">Сохранить</button></form>`,
   );
-  const form = $("#edit"),
-    fields = form.elements;
+  const fields = $("#edit").elements;
+  function toggle(sel, show) {
+    const node = $(sel);
+    node.hidden = !show;
+    node
+      .querySelectorAll("select,input")
+      .forEach((el) => (el.disabled = !show));
+  }
+  function transfers() {
+    const names = accounts.balances
+      .filter((b) => b.currency === fields.currency.value.toUpperCase())
+      .map((b) => [b.name, b.name]);
+    fields.source.innerHTML = options(names, fields.source.value || initial);
+    fields.toWallet.innerHTML = options(
+      names.filter(([name]) => name !== fields.source.value),
+      fields.toWallet.value || a.toWallet,
+    );
+    $("#hint").textContent =
+      names.length < 2
+        ? "Для перевода добавьте два счёта в одной валюте в разделе «Счета» или выберите другую валюту."
+        : "Перевод меняет только остатки по счетам и скрыт от ИИ.";
+  }
   function sync() {
-    const income = fields.direction.value === "in";
-    $("#linked").hidden = income;
-    fields.vehicle.disabled = income;
-    fields.mileage.disabled = income || !fields.vehicle.value;
+    const kind = fields.direction.value,
+      service = kind === "service",
+      move = kind === "transfer";
+    toggle("#linked", kind === "out" || service);
+    toggle("#interval", service);
+    toggle("#move", move);
+    toggle("#regular", !move);
+    fields.private.closest("label").hidden = move;
+    fields.vehicle.required = service;
+    fields.mileage.disabled = fields.vehicle.disabled || !fields.vehicle.value;
+    fields.mileage.required = service && !!fields.intervalKm.value;
     fields.mileage.placeholder = String(
       accounts.cars.find((c) => c.vehicle === fields.vehicle.value)?.odometer ??
         "",
     );
+    fields.amount.required = !service;
+    fields.folder.required = service;
+    fields.folder.innerHTML = options(
+      [
+        ["", "Выбрать"],
+        ...[
+          ...new Set([
+            ...accounts.book[kind === "in" ? "in" : "out"],
+            ...(a.folder && original === kind ? [a.folder] : []),
+          ]),
+        ].map((n) => [n, n]),
+      ],
+      original === kind ? a.folder : "",
+    );
+    $("#hint").textContent =
+      kind === "plan"
+        ? "Дата задаёт срок платежа. Расход появится после отметки об оплате."
+        : service
+          ? "Выберите категорию работы. Для бесплатного ТО оставьте сумму пустой. Интервалы можно пропустить."
+          : "";
+    if (move) transfers();
+    $("#hint").hidden = !$("#hint").textContent;
   }
   fields.direction.onchange = sync;
   fields.vehicle.onchange = () => {
     fields.mileage.value = "";
-    sync();
+    fields.mileage.disabled = !fields.vehicle.value;
+    fields.mileage.placeholder = String(
+      accounts.cars.find((c) => c.vehicle === fields.vehicle.value)?.odometer ??
+        "",
+    );
+  };
+  fields.intervalKm.oninput = () =>
+    (fields.mileage.required = !!fields.intervalKm.value);
+  fields.source.onchange = transfers;
+  fields.currency.oninput = () => {
+    if (fields.direction.value === "transfer") transfers();
+  };
+  fields.wallet.onchange = () => {
+    const matches = accounts.balances.filter(
+      (b) => b.name === fields.wallet.value,
+    );
+    if (matches.length === 1) fields.currency.value = matches[0].currency;
   };
   sync();
 }
@@ -1044,14 +1203,20 @@ async function view(r, processNow = false) {
       (a.progress != null
         ? '<progress max="100" value="' + a.progress + '"></progress>'
         : "") +
-      (a.minor ? esc(money(a.minor, a.currency)) : "") +
+      (a.minor
+        ? esc(money(a.toWallet ? Math.abs(a.minor) : a.minor, a.currency))
+        : "") +
+      (a.scheduled && r.active
+        ? btn("paid:" + r.id, "Отметить оплаченным", "check", "primary")
+        : "") +
       (a.vehicle && r.active
-        ? btn("vehicle:" + a.vehicle, "Расходы этого авто", "car-front", "link")
+        ? btn("vehicle:" + a.vehicle, "История этого авто", "car-front", "link")
         : "") +
       '<div class="flex wrap">' +
       (r.active && a.kind === "car"
         ? btn("cost:" + r.id, "Добавить расход", "plus", "link") +
-          btn("expenses:" + r.id, "История расходов", "history", "link")
+          btn("service:" + r.id, "Обслуживание", "settings-2", "link") +
+          btn("expenses:" + r.id, "История", "history", "link")
         : "") +
       ((types.includes(a.kind) || a.kind === "user") && r.active
         ? btn("edit:" + r.id, "Изменить", "pencil", "link")
@@ -1189,6 +1354,7 @@ async function navigate(k, filter = {}, restore = false) {
     if (backStack.length > 100) backStack.shift();
   }
   selection = filter;
+  if (filter.flow) chartFlow = filter.flow;
   if (data.cars) accounts = data;
   rows = data.items;
   next = data.next;
@@ -1215,6 +1381,86 @@ async function act(action) {
   const r =
     rows.find((row) => row.id === key) || extra.find((row) => row.id === key);
   switch (op) {
+    case "chart":
+      chartFlow = key;
+      if (selection.category) return navigate("finance", commonFilter());
+      return render();
+    case "month":
+      return navigate("finance", { ...commonFilter(), month: key });
+    case "unslice":
+      return navigate("finance", commonFilter());
+    case "slice": {
+      const group = (chartFlow === "in" ? accounts.incomes : accounts.expenses)[
+        Number(key)
+      ];
+      await navigate("finance", {
+        ...selection,
+        category: group.category,
+        flow: chartFlow,
+        denomination: group.currency,
+      });
+      $("#operations")?.scrollIntoView();
+      return;
+    }
+    case "balance":
+      return navigate("finance", {
+        ...commonFilter(),
+        wallet: accounts.balances[key].name,
+      });
+    case "wallets":
+      return wallets(key);
+    case "categories":
+      return categories(key);
+    case "removeCategory": {
+      const index = Number(action.split(":")[2]);
+      const list = accounts.book[key];
+      if (
+        !confirm("Убрать «" + list[index] + "» из списка? История сохранится.")
+      )
+        return;
+      await updateBook({ [key]: list.filter((_, i) => i !== index) });
+      return categories(key);
+    }
+    case "standard": {
+      const existing = accounts.book[key],
+        names = existing.map(foldName);
+      await updateBook({
+        [key]: [
+          ...existing,
+          ...accounts.standard[key].filter((n) => !names.includes(foldName(n))),
+        ],
+      });
+      return categories(key);
+    }
+    case "service":
+      return financeEditor(null, r.meta.assetId || r.id, "service");
+    case "preset": {
+      const [, , currency, index] = action.split(":");
+      const folder = accounts.book[key][index];
+      return financeEditor(null, null, key, { currency, folder });
+    }
+    case "entry": {
+      if (key === "transfer") {
+        const pairs = accounts.balances.filter((b, i, all) =>
+          all.some((o, j) => j !== i && b.currency === o.currency),
+        );
+        if (!pairs.length) {
+          wallets();
+          return notify("Сначала добавьте два счёта в одной валюте.");
+        }
+        const preferred =
+          pairs.find((b) => b.name === selection.wallet) || pairs[0];
+        return financeEditor(null, null, key, {
+          wallet: preferred.name,
+          currency: preferred.currency,
+        });
+      }
+      return financeEditor(null, null, key, { currency: action.split(":")[2] });
+    }
+    case "paid":
+      if (!r?.meta.scheduled || !r.active) return;
+      modal.close();
+      return persist(r, { scheduled: false, date: localDay() });
     case "vehicle":
       return navigate("finance", { vehicle: key });
     case "clear":
@@ -1390,7 +1636,7 @@ async function act(action) {
         new Blob(
           [
             JSON.stringify(
-              { version: 1, items: rows, settings: pref },
+              { version: 1, items: rows, settings: pref, book: accounts.book },
               null,
               2,
             ),
@@ -1405,8 +1651,39 @@ async function act(action) {
     }
   }
 }
+function commonFilter() {
+  const { category, flow, denomination, ...rest } = selection;
+  return rest;
+}
 async function submit(form) {
   const data = Object.fromEntries(new FormData(form));
+  if (form.id === "category") {
+    const flow = form.dataset.flow,
+      label = data.label.trim(),
+      labels = accounts.book[flow];
+    if (!label || labels.some((n) => foldName(n) === foldName(label)))
+      throw Error("Укажите новое название категории.");
+    if (labels.length >= 100) throw Error("В списке уже 100 категорий.");
+    await updateBook({ [flow]: [label, ...labels] });
+    return categories(flow);
+  }
+  if (form.id === "wallet") {
+    const name = data.name.trim(),
+      currency = data.currency.toUpperCase(),
+      opening = parseMoney(data.opening);
+    if (!name) throw Error("Введите название счёта.");
+    const match = (b) =>
+      foldName(b.name) === foldName(name) && b.currency === currency;
+    if (
+      !form.elements.namedItem("name").readOnly &&
+      accounts.balances.some(match)
+    )
+      throw Error("Такой счёт уже есть.");
+    const openings = accounts.book.openings.filter((b) => !match(b));
+    if (openings.length >= 80) throw Error("Уже добавлено 80 счетов.");
+    await updateBook({ openings: [...openings, { name, currency, opening }] });
+    return wallets();
+  }
   if (form.id === "ledger")
     return navigate(
       "finance",
@@ -1477,7 +1754,7 @@ async function submit(form) {
       private: !!data.private,
       ...data,
     };
-    body.private = !!data.private;
+    body.private = data.direction === "transfer" || !!data.private;
     if (old?.private && !body.private) {
       if (!confirm("Разрешить передачу этой записи ИИ?")) return;
       body.share = true;
@@ -1500,21 +1777,30 @@ async function submit(form) {
     for (const k of ["mileage", "progress", "year"])
       if (k in body) body[k] = Number(body[k]);
     if (body.amount != null) {
-      const value = body.amount.trim().replace(",", ".");
-      if (!/^\d{1,11}(\.\d{1,2})?$/.test(value))
-        throw Error("Введите положительную сумму с точностью до сотых.");
-      const [units, part = ""] = value.split(".");
-      body.minor =
-        (Number(units) * 100 + Number(part.padEnd(2, "0"))) *
-        (body.direction === "out" ? -1 : 1);
-      if (!body.minor || Math.abs(body.minor) > 1e12)
-        throw Error(
-          "Сумма должна быть больше нуля и не превышать 10 миллиардов.",
-        );
+      const dir = body.direction;
+      if (dir === "service") {
+        body.service = true;
+        for (const name of ["intervalMonths", "intervalKm"]) {
+          if (body[name]) body[name] = Number(body[name]);
+          else delete body[name];
+        }
+      }
+      if (dir === "transfer") {
+        body.wallet = body.source;
+        delete body.source;
+        body.private = true;
+        if (!body.toWallet || !body.wallet)
+          throw Error("Нужны два счёта в этой валюте.");
+      }
+      if (dir === "plan") body.scheduled = true;
+      const amount = parseMoney(body.amount || (body.service ? "0" : ""));
+      if (amount < 0 || (!amount && !body.service))
+        throw Error("Введите сумму больше нуля.");
+      body.minor = dir === "in" ? amount : -amount;
       body.body =
         body.body.trim() ||
         body.folder ||
-        (body.direction === "out" ? "Расход" : "Доход");
+        (dir === "transfer" ? "Перевод" : dir === "in" ? "Доход" : "Расход");
       delete body.direction;
       delete body.amount;
       body.currency = body.currency.toUpperCase();
@@ -1532,7 +1818,10 @@ async function submit(form) {
       page === "finance" &&
       ((selection.vehicle && body.vehicle !== selection.vehicle) ||
         (selection.month && !body.date?.startsWith(selection.month)) ||
-        (selection.wallet && selection.wallet !== body.wallet))
+        selection.category ||
+        (selection.wallet &&
+          selection.wallet !== body.wallet &&
+          selection.wallet !== body.toWallet))
     )
       selection = {};
     await load();

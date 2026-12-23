@@ -17,6 +17,7 @@ const types = {
   "/icon-512.png": "image/png",
   "/index.html": "text/html",
   "/app.js": "text/javascript",
+  "/finance.js": "text/javascript",
   "/style.css": "text/css",
   "/mark.svg": "image/svg+xml",
   "/icons.svg": "image/svg+xml",
@@ -153,7 +154,7 @@ try {
   await visible(".vehicle");
   await click('[data-act^="cost:"]');
   await one("[name=amount]").fill("180,15");
-  await one("#edit [name=folder]").fill("Замена масла");
+  await one("#edit [name=folder]").selectOption("Замена масла");
   await one("#edit [name=wallet]").fill("Карта");
   await one("#edit [name=mileage]").fill("125000");
   await click("#edit button");
@@ -162,8 +163,7 @@ try {
   await snapshot("garage");
   await click('[data-act^="expenses:"]');
   await visible('.balance:has-text("180,15")');
-  await click(".balance summary");
-  await visible('.balance details:has-text("Замена масла")');
+  await visible('.balance .portions:has-text("Замена масла")');
   await act("clear");
   await page.waitForSelector(
     "#ledger [name=vehicle] option:checked[value='']",
@@ -175,6 +175,7 @@ try {
   await one("#edit [name=body]").fill("Вознаграждение");
   await click("#edit button");
   await visible('.balance h2:has-text("820,05")');
+  await click(".filters summary");
   await one("#ledger [name=wallet]").selectOption("Карта");
   await click("#ledger .primary");
   await visible('.balance h2:has-text("180,15")');
@@ -186,8 +187,80 @@ try {
   await visible("#edit");
   await snapshot("phone-cost");
   await act("close");
+  await act("clear");
+  await visible('.balance h2:has-text("820,05")');
+  await act("categories:out");
+  await one("#category input").fill("Хобби");
+  await click("#category .primary");
+  await visible('#modal .rowwrap:has-text("Хобби")');
+  await snapshot("phone-categories");
+  await act("close");
+  await click('.preset[title*="Хобби"]');
+  assert.equal(await one("#edit [name=folder]").inputValue(), "Хобби");
+  await one("#edit [name=amount]").fill("45");
+  await click("#edit .primary");
+  await visible('.balance h2:has-text("775,05")');
+  await act("categories:out");
+  page.once("dialog", (d) => d.accept());
+  await click('#modal .rowwrap:has-text("Хобби") button');
+  await page.waitForSelector('#modal .rowwrap:has-text("Хобби")', {
+    state: "detached",
+  });
+  await act("close");
+  await click('.portion:has-text("Хобби")');
+  await visible('#operations:has-text("Хобби")');
+  assert.equal(await page.locator("#results .record").count(), 1);
+  await act("unslice");
+  await visible('#operations:has-text("Операции")');
+  await act("chart:in");
+  await visible('.portion:has-text("1 000,20")');
+  await act("chart:out");
+  await click('.preset[title*="Продукты"]');
+  await one("#edit [name=amount]").fill("98");
+  await click("#edit .primary");
+  await visible('.balance h2:has-text("677,05")');
+  await act("wallets");
+  await one("#wallet [name=name]").fill("Сбережения");
+  await one("#wallet [name=opening]").fill("125,75");
+  await click("#wallet .primary");
+  await visible('#modal .rowwrap:has-text("Сбережения")');
+  await act("close");
+  await act("entry:transfer");
+  await one("#edit [name=source]").selectOption("Наличные");
+  await one("#edit [name=toWallet]").selectOption("Сбережения");
+  await one("#edit [name=amount]").fill("100");
+  await click("#edit .primary");
+  await visible('.account:has-text("225,75")');
+  await visible('.balance h2:has-text("677,05")');
+  await act("entry:plan");
+  await one("#edit [name=amount]").fill("25");
+  await one("#edit [name=body]").fill("Интернет");
+  await one("#edit [name=folder]").selectOption("Связь");
+  await click("#edit .primary");
+  await visible('.notices:has-text("Интернет")');
+  await visible('.balance h2:has-text("677,05")');
+  await click(".notices button");
+  await click('[data-act^="paid:"]');
+  await visible('.balance h2:has-text("652,05")');
+  await page.waitForSelector(".notices", { state: "detached" });
+  await one(".balance").evaluate((el) => el.scrollIntoView());
+  await page.waitForSelector("#toast", { state: "hidden" });
+  await snapshot("phone-ring");
   await page.setViewportSize({ width: 1340, height: 900 });
+  await one(".balance").evaluate((el) => el.scrollIntoView());
+  await snapshot("report");
+  await act("page:other");
+  await act("page:car");
+  await click('[data-act^="service:"]');
+  await one("#edit [name=folder]").selectOption("Замена масла");
+  await one("#edit [name=mileage]").fill("125500");
+  await one("#edit [name=intervalKm]").fill("10000");
+  await one("#edit [name=intervalMonths]").fill("12");
+  await click("#edit .primary");
+  await visible('.vehicle .reminder:has-text("135 500")');
+  await visible('.vehicle:has-text("180,15")');
   await act("page:home");
+  await visible('.notices:has-text("Замена масла")');
   await visible(".hero");
   await act("new:note");
   await one("[name=body]").fill("Проверка Ёж-372 <b>текст</b>");
@@ -236,34 +309,52 @@ try {
   await act("close");
   await page.setViewportSize({ width: 375, height: 812 });
   await snapshot("phone-chat");
-  const swipe = async (start,end,dy=0) => page.evaluate(({start,end,dy})=>{
-    const target=document.querySelector("main");
-    const point=(x,y)=>new Touch({identifier:1,target,clientX:x,clientY:y});
-    const first=point(start,300),last=point(end,300+dy);
-    target.dispatchEvent(new TouchEvent("touchstart",{bubbles:true,touches:[first],changedTouches:[first]}));
-    target.dispatchEvent(new TouchEvent("touchend",{bubbles:true,touches:[],changedTouches:[last]}));
-  },{start,end,dy});
-  await swipe(2,130);
+  const swipe = async (start, end, dy = 0) =>
+    page.evaluate(
+      ({ start, end, dy }) => {
+        const target = document.querySelector("main");
+        const point = (x, y) =>
+          new Touch({ identifier: 1, target, clientX: x, clientY: y });
+        const first = point(start, 300),
+          last = point(end, 300 + dy);
+        target.dispatchEvent(
+          new TouchEvent("touchstart", {
+            bubbles: true,
+            touches: [first],
+            changedTouches: [first],
+          }),
+        );
+        target.dispatchEvent(
+          new TouchEvent("touchend", {
+            bubbles: true,
+            touches: [],
+            changedTouches: [last],
+          }),
+        );
+      },
+      { start, end, dy },
+    );
+  await swipe(2, 130);
   await visible("aside.open");
-  await swipe(373,220);
-  await page.waitForSelector("aside.open",{state:"hidden"});
-  await swipe(2,130);
+  await swipe(373, 220);
+  await page.waitForSelector("aside.open", { state: "hidden" });
+  await swipe(2, 130);
   await visible("aside.open");
   await act("page:settings");
   await visible("#settings");
-  await swipe(373,220,200);
-  assert.equal(await page.locator("#settings").count(),1);
-  await swipe(373,220);
+  await swipe(373, 220, 200);
+  assert.equal(await page.locator("#settings").count(), 1);
+  await swipe(373, 220);
   await visible(".bubble.user");
   await act("quick");
   await act("new:note");
   await one("#edit [name=body]").fill("Незавершённая запись");
-  page.once("dialog",dialog=>dialog.dismiss());
-  await swipe(373,220);
-  assert.equal(await page.locator("#edit").count(),1);
-  page.once("dialog",dialog=>dialog.accept());
-  await swipe(373,220);
-  await page.waitForSelector("#edit",{state:"hidden"});
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await swipe(373, 220);
+  assert.equal(await page.locator("#edit").count(), 1);
+  page.once("dialog", (dialog) => dialog.accept());
+  await swipe(373, 220);
+  await page.waitForSelector("#edit", { state: "hidden" });
   await act("menu");
   await act("page:home");
   await visible(".hero");
@@ -278,7 +369,7 @@ try {
   await visible("#login");
   assert.deepEqual(errors, []);
   console.log(
-    "Edge web flow passed: login, notes, owner search, privacy, settings, chat, history, logout, desktop and mobile",
+    "Edge web flow passed: categories, charts, accounts, transfers, payments, service reminders, login, notes, owner search, privacy, settings, chat, history, logout, desktop and mobile",
   );
 } finally {
   await browser.close();
