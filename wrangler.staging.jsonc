@@ -9,5 +9,7 @@
  "ai":{"binding":"AI"},
  "vars":{"DEEPSEEK_MODEL":"deepseek-flash"},
  "vectorize":[{"binding":"VECTORIZE","index_name":"personal-ai-memory-staging-v1"}],
+ "durable_objects":{"bindings":[{"name":"REMINDERS","class_name":"ReminderScheduler"}]},
+ "migrations":[{"tag":"v1-reminders","new_sqlite_classes":["ReminderScheduler"]}],
  "triggers":{"crons":["*/5 * * * *"]}
 }

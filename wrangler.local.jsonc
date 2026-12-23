@@ -8,5 +8,7 @@
   "d1_databases": [
     {"binding":"DB","database_name":"personal-ai-memory-local","database_id":"local-only","migrations_dir":"migrations"}
   ],
+  "durable_objects": {"bindings":[{"name":"REMINDERS","class_name":"ReminderScheduler"}]},
+  "migrations": [{"tag":"v1-reminders","new_sqlite_classes":["ReminderScheduler"]}],
   "triggers": {"crons":["*/5 * * * *"]}
 }

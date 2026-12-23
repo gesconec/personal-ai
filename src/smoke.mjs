@@ -215,6 +215,24 @@ try {
   }
   assert.equal(delivered, 1);
   assert.equal((await call("life/notifications", {}))[0].status, "sent");
+  const soonStart = Date.now();
+  const soon = await call("life/talk", {
+    key: crypto.randomUUID(),
+    thread: crypto.randomUUID(),
+    query: "Напомни через 15 секунд проверить тестовый таймер",
+    zone: "Asia/Tbilisi",
+  });
+  const soonEnd = Date.now();
+  assert.match(
+    (await call("life/versions", { id: soon.id }))[0].body,
+    /Напомню/,
+  );
+  const timer = (
+    await call("life/list", { section: "home" })
+  ).notifications.find((n) => /тестовый таймер/.test(n.title));
+  // Due times are stored at whole-second granularity, so the target may round
+  // down by up to a second relative to the millisecond clock.
+  assert.ok(timer.due >= soonStart + 14000 && timer.due <= soonEnd + 15000);
   console.log("Local Worker D1 smoke passed");
 } finally {
   await mf.dispose();

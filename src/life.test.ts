@@ -3,11 +3,15 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID as id } from "node:crypto";
 import { Local } from "./local.js";
 import { Memory, DailyLimit } from "./memory.js";
-import { handle } from "./worker.js";
+import { handle, ReminderScheduler } from "./worker.js";
 import { backup, restore } from "./backup.js";
 import { telegram } from "./telegram.js";
 import { type Dialogue } from "./life.js";
-import { deliverReminders } from "./reminders.js";
+import {
+  deliverReminders,
+  interpretReminder,
+  nextReminderAt,
+} from "./reminders.js";
 
 test("reminder requests create the selected section once and show their time on home", async () => {
   const memory = new Memory(
@@ -63,6 +67,111 @@ test("reminder requests create the selected section once and show their time on 
     query: "Напомни забрать куртку",
   });
   assert.equal((await post("life/notifications")).length, 3);
+});
+
+test("short relative delays keep second precision and drive the next alarm", async () => {
+  const now = Date.UTC(2026, 0, 13, 10, 0, 0);
+  const memory = new Memory(new Local(), {}, () => now);
+  const { post } = client(memory);
+  const draft = await interpretReminder(
+    "Напомни через 15 секунд проверить чайник",
+    now,
+    "Asia/Tbilisi",
+  );
+  assert.equal(draft?.time, "14:00:15");
+  assert.equal(draft?.date, "2026-01-13");
+  const created = await post("life/save", {
+    key: id(),
+    kind: "reminder",
+    body: "Проверить чайник",
+    date: "2026-01-13",
+    time: "14:00:15",
+    zone: "Asia/Tbilisi",
+    private: true,
+    notify: true,
+  });
+  const [row] = await memory.rows(
+    "SELECT json_extract(meta,'$.reminderDue') AS due FROM messages WHERE id=?",
+    created.id,
+  );
+  assert.equal(Number(row.due), now + 15000);
+  assert.equal(await nextReminderAt(memory), now + 15000);
+  const received: string[] = [];
+  await deliverReminders(memory, async (title) => {
+    received.push(title);
+  });
+  assert.equal(received.length, 0);
+  assert.equal(await nextReminderAt(memory), now + 15000);
+});
+
+test("the reminder alarm delivers due notifications and reschedules", async () => {
+  const local = new Local();
+  const memory = new Memory(local, {}, () => Date.UTC(2026, 0, 13, 10));
+  const { post } = client(memory);
+  const created = await post("life/save", {
+    key: id(),
+    kind: "reminder",
+    body: "Чайник",
+    date: "2026-01-13",
+    time: "14:00:15",
+    zone: "Asia/Tbilisi",
+    private: true,
+    notify: true,
+  });
+  await local.batch([
+    [
+      "UPDATE messages SET meta=json_set(meta,'$.reminderDue',?) WHERE id=?",
+      Date.now() - 1000,
+      created.id,
+    ],
+  ]);
+  interface FakePrepared {
+    sql: string;
+    args: unknown[];
+    bind(...args: unknown[]): FakePrepared;
+  }
+  const prepared = (sql: string, args: unknown[] = []): FakePrepared => ({
+    sql,
+    args,
+    bind: (...more) => prepared(sql, [...args, ...more]),
+  });
+  const DB = {
+    prepare: (sql: string) => prepared(sql),
+    batch: async (list: unknown[]) =>
+      (
+        await local.batch(
+          (list as { sql: string; args: unknown[] }[]).map(
+            ({ sql, args }) =>
+              [sql, ...args] as [string, ...(string | number | null)[]],
+          ),
+        )
+      ).map((results) => ({ results })),
+  };
+  const alarms: number[] = [];
+  const scheduler = new ReminderScheduler(
+    {
+      storage: {
+        setAlarm: async (at: number) => {
+          alarms.push(at);
+        },
+      },
+    },
+    { DB, TELEGRAM_BOT_TOKEN: "local-testing-only", TELEGRAM_OWNER_ID: "4242" },
+  );
+  const network = globalThis.fetch;
+  const sent: string[] = [];
+  try {
+    globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+      sent.push(JSON.parse(String(init?.body)).text);
+      return Response.json({ ok: true });
+    }) as typeof globalThis.fetch;
+    await scheduler.alarm();
+  } finally {
+    globalThis.fetch = network;
+  }
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /Чайник/);
+  assert.equal(alarms.length, 0);
 });
 
 test("reminder delivery retries failures, ignores cancelled times and sends one notification per schedule", async () => {

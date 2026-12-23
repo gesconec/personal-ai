@@ -663,7 +663,7 @@ export async function life(
       }
       if (photo) stored = JSON.stringify({ ...meta, photo });
       if (notify) {
-        const time = meta.time?.slice(0, 5) || "09:00";
+        const time = meta.time?.slice(0, 8) || "09:00";
         const same =
           previous?.reminderKey &&
           previous.date === meta.date &&

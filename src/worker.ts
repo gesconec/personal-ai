@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { life, type Dialogue } from "./life.js";
 import { telegram, type TelegramConfig } from "./telegram.js";
-import { deliverReminders, reminderDraft } from "./reminders.js";
+import {
+  deliverReminders,
+  nextReminderAt,
+  reminderDraft,
+} from "./reminders.js";
 import { issueCode, login, session } from "./auth.js";
 import { type Index, nearest, sync } from "./vectorize.js";
 import {
@@ -30,6 +34,10 @@ interface Env extends TelegramConfig {
   DEEPSEEK_MODEL?: string;
   DEEPSEEK_DAILY_LIMIT?: string;
   DEEPSEEK_API_KEY?: string;
+  REMINDERS?: {
+    idFromName(name: string): unknown;
+    get(id: unknown): { fetch(url: string): Promise<Response> };
+  };
 }
 export function deepseek(
   env: Pick<Env, "DEEPSEEK_API_KEY" | "DEEPSEEK_MODEL">,
@@ -295,13 +303,90 @@ export async function handle(
     return reply({ code, requestId: crypto.randomUUID() }, code);
   }
 }
+async function deliverTelegram(env: Env) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  const owner = env.TELEGRAM_OWNER_ID;
+  if (!token || !owner?.match(/^\d+$/)) return;
+  await deliverReminders(engine(env), async (title, kind) => {
+    const heading =
+      kind === "event"
+        ? "Календарь"
+        : kind === "task"
+          ? "Задача"
+          : "Напоминание";
+    const result = await fetch(
+      "https://api.telegram.org/bot" + token + "/sendMessage",
+      {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(6000),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          chat_id: owner,
+          text: heading + "\n" + title,
+          link_preview_options: { is_disabled: true },
+        }),
+      },
+    );
+    if (
+      !result.ok ||
+      !z.object({ ok: z.literal(true) }).safeParse(await result.json()).success
+    )
+      throw new Error("Telegram did not accept the reminder");
+  });
+}
+async function poke(env: Env) {
+  if (!env.REMINDERS || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_OWNER_ID)
+    return;
+  try {
+    await env.REMINDERS.get(env.REMINDERS.idFromName("owner")).fetch(
+      "https://reminders/schedule",
+    );
+  } catch {
+    // The five-minute cron remains a fallback if the alarm was not set.
+  }
+}
+export class ReminderScheduler {
+  constructor(
+    private state: { storage: { setAlarm(at: number): Promise<void> } },
+    private env: Env,
+  ) {}
+  async fetch() {
+    await this.schedule();
+    return Response.json({ ok: true });
+  }
+  async alarm() {
+    await deliverTelegram(this.env);
+    await this.schedule();
+  }
+  private async schedule() {
+    const next = await nextReminderAt(engine(this.env));
+    if (next != null)
+      await this.state.storage.setAlarm(Math.max(next, Date.now()));
+  }
+}
 export default {
-  async fetch(req: Request, env: Env) {
+  async fetch(
+    req: Request,
+    env: Env,
+    ctx?: { waitUntil(p: Promise<unknown>): void },
+  ) {
     const memory = engine(env);
-    if (new URL(req.url).pathname !== "/v1/telegram/webhook")
-      return handle(req, env.OWNER_API_SECRET, memory);
+    const path = new URL(req.url).pathname;
+    const reschedule = () => {
+      const done = poke(env);
+      if (ctx) ctx.waitUntil(done);
+      else return done;
+    };
+    if (path !== "/v1/telegram/webhook") {
+      const response = await handle(req, env.OWNER_API_SECRET, memory);
+      if (response.ok && path.startsWith("/v1/life/")) await reschedule();
+      return response;
+    }
     try {
-      return await telegram(req, env, memory, read);
+      const response = await telegram(req, env, memory, read);
+      await reschedule();
+      return response;
     } catch (error) {
       const status = error instanceof SyntaxError ? 400 : 503;
       return new Response(null, {
@@ -312,37 +397,7 @@ export default {
   },
   async scheduled(_: unknown, env: Env) {
     const m = engine(env);
-    const token = env.TELEGRAM_BOT_TOKEN;
-    const owner = env.TELEGRAM_OWNER_ID;
-    if (token && owner?.match(/^\d+$/))
-      await deliverReminders(m, async (title, kind) => {
-        const heading =
-          kind === "event"
-            ? "Календарь"
-            : kind === "task"
-              ? "Задача"
-              : "Напоминание";
-        const result = await fetch(
-          "https://api.telegram.org/bot" + token + "/sendMessage",
-          {
-            method: "POST",
-            redirect: "error",
-            signal: AbortSignal.timeout(6000),
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              chat_id: owner,
-              text: heading + "\n" + title,
-              link_preview_options: { is_disabled: true },
-            }),
-          },
-        );
-        if (
-          !result.ok ||
-          !z.object({ ok: z.literal(true) }).safeParse(await result.json())
-            .success
-        )
-          throw new Error("Telegram did not accept the reminder");
-      });
+    await deliverTelegram(env);
     for (let i = 0; i < 5 && (await m.work()); i++) {}
     if (env.VECTORIZE) await sync(m, env.VECTORIZE);
   },

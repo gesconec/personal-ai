@@ -21,7 +21,7 @@ export const reminderDraft = z.strictObject({
   date: z.iso.date().nullable(),
   time: z
     .string()
-    .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+    .regex(/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/)
     .nullable(),
 });
 type Draft = z.infer<typeof reminderDraft>;
@@ -39,7 +39,7 @@ export const reminderRequest = (query: string) =>
         query,
       );
 
-export function localClock(ms: number, zone: string) {
+export function localClock(ms: number, zone: string, seconds = false) {
   const parts = new Intl.DateTimeFormat("sv-SE", {
     timeZone: zone,
     year: "numeric",
@@ -47,6 +47,7 @@ export function localClock(ms: number, zone: string) {
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
+    ...(seconds ? { second: "2-digit" } : {}),
     hourCycle: "h23",
   }).formatToParts(ms);
   const values = Object.fromEntries(parts.map((p) => [p.type, p.value]));
@@ -59,21 +60,25 @@ export function localClock(ms: number, zone: string) {
     "T" +
     values.hour +
     ":" +
-    values.minute
+    values.minute +
+    (seconds ? ":" + values.second : "")
   );
 }
 export function reminderTimestamp(date: string, time: string, zone: string) {
-  const local = date + "T" + time.slice(0, 5);
+  const seconds = time.length > 5;
+  const local = date + "T" + time.slice(0, seconds ? 8 : 5);
   const naive = Date.parse(local + "Z");
   const offsets = new Set(
     [-86400000, 0, 86400000].map(
       (delta) =>
-        Date.parse(localClock(naive + delta, zone) + "Z") - naive - delta,
+        Date.parse(localClock(naive + delta, zone, seconds) + "Z") -
+        naive -
+        delta,
     ),
   );
   const possible = [...offsets]
     .map((offset) => naive - offset)
-    .filter((ms) => localClock(ms, zone) === local)
+    .filter((ms) => localClock(ms, zone, seconds) === local)
     .sort((a, b) => a - b);
   if (!possible.length) throw new Failure(422);
   return possible[0];
@@ -86,8 +91,13 @@ export async function interpretReminder(
   planner?: ReminderPlanner,
 ): Promise<Draft | null> {
   const local = localClock(now, zone);
+  const delay = query.match(
+    /(?:через|\bin)\s+(\d{1,4})\s*(сек\p{L}*|мин\p{L}*|час\p{L}*|seconds?\b|minutes?\b|hours?\b)/iu,
+  );
   let model: Draft | null = null;
-  if (planner) {
+  // A relative delay is resolved locally: the model round trip would eat
+  // most of a short interval like "in 15 seconds".
+  if (planner && !delay) {
     try {
       const parsed = await planner({ query, now: local, zone });
       if (parsed) model = reminderDraft.parse(parsed);
@@ -104,9 +114,6 @@ export async function interpretReminder(
     ?.slice(1)
     .map((n) => n.padStart(2, "0"))
     .join(":");
-  const delay = query.match(
-    /(?:через|\bin)\s+(\d{1,4})\s*(мин\p{L}*|час\p{L}*|minutes?\b|hours?\b)/iu,
-  );
   let date = iso ?? null;
   let clock = time ?? null;
   if (!date && dayWord) {
@@ -122,11 +129,13 @@ export async function interpretReminder(
     date = day.toISOString().slice(0, 10);
   }
   if (!date && delay && Number(delay[1]) > 0) {
-    const multiplier = /час|hour/iu.test(delay[2]) ? 60 : 1;
-    const target = localClock(
-      now + Number(delay[1]) * multiplier * 60000,
-      zone,
-    );
+    const withSeconds = /сек|second/iu.test(delay[2]);
+    const unit = withSeconds
+      ? 1000
+      : /час|hour/iu.test(delay[2])
+        ? 3600000
+        : 60000;
+    const target = localClock(now + Number(delay[1]) * unit, zone, withSeconds);
     [date, clock] = target.split("T");
   }
   const explicitKind = /просто напомни|отдельн\p{L}* напоминан/iu.test(query)
@@ -182,6 +191,15 @@ export const remindersForHome = (m: Memory) =>
  WHERE ${eligible} AND (d.status IS NULL OR d.status<>'sent' OR ${due}>?) ORDER BY ${due},m.rowid LIMIT 24`,
     m.now() - 7 * 86400000,
   );
+
+export async function nextReminderAt(m: Memory): Promise<number | null> {
+  const [row] = await m.rows(
+    `SELECT MIN(CASE WHEN d.status='waiting' THEN max(${due},d.next_at) ELSE ${due} END) AS next
+ FROM messages m LEFT JOIN reminder_delivery d ON d.schedule=${schedule}
+ WHERE ${eligible} AND (d.schedule IS NULL OR d.status='waiting')`,
+  );
+  return row?.next == null ? null : Number(row.next);
+}
 
 export async function deliverReminders(
   m: Memory,
