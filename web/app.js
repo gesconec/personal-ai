@@ -2537,4 +2537,20 @@ setInterval(async () => {
     // The existing panel stays available when the network is interrupted.
   }
 }, 60000);
-boot();
+(async () => {
+  const tg = window.Telegram?.WebApp;
+  if (tg && tg.initData) {
+    tg.ready();
+    tg.expand();
+    try {
+      await fetch("/v1/access/telegram", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ initData: tg.initData }),
+      });
+    } catch {
+      // Fall back to the one-time code login when auto-login is unavailable.
+    }
+  }
+  boot();
+})();

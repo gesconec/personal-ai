@@ -139,7 +139,7 @@ async function recordReminderDrafts(
     const itemKey = i === 0 ? key : crypto.randomUUID();
     if (!draft.date) {
       lines.push(
-        `«${draft.title}»: укажите дату и время, например «завтра в 18:00».`,
+        `⚠️ «${draft.title}»: укажите дату и время, например «завтра в 18:00».`,
       );
       continue;
     }
@@ -173,7 +173,7 @@ async function recordReminderDrafts(
           );
         else {
           lines.push(
-            `«${draft.title}»: это время уже прошло или недоступно в выбранном часовом поясе. Укажите другое время.`,
+            `⚠️ «${draft.title}»: это время уже прошло или недоступно в выбранном часовом поясе. Укажите другое время.`,
           );
           continue;
         }
@@ -181,23 +181,25 @@ async function recordReminderDrafts(
     }
     if (existing?.active) {
       const { meta } = format(existing);
+      const kind = meta.kind as "task" | "event" | "reminder";
       const type = {
         task: "Задачи",
         event: "Календарь",
         reminder: "Напоминания",
-      }[meta.kind as "task" | "event" | "reminder"];
+      }[kind];
+      const emoji = { task: "✅", event: "📅", reminder: "⏰" }[kind];
       lines.push(
-        `Добавлено в раздел «${type}». ${existing.body}\nНапомню ${meta.date.split("-").reverse().join(".")} в ${meta.time} (${meta.reminderZone}).`,
+        `${emoji} Добавлено в раздел «${type}»\n${existing.body}\n🔔 Напомню ${meta.date.split("-").reverse().join(".")} в ${meta.time} (${meta.reminderZone}).`,
       );
     } else if (existing) {
       lines.push(
-        "Это напоминание уже было создано. Его актуальную версию можно найти в соответствующем разделе.",
+        "ℹ️ Это напоминание уже было создано. Его актуальную версию можно найти в соответствующем разделе.",
       );
     }
   }
   return lines.length
     ? lines.join("\n\n")
-    : "Укажите дату и время в просьбе. Например, «Напомни завтра в 18:00 забрать заказ».";
+    : "⚠️ Укажите дату и время в просьбе. Например, «Напомни завтра в 18:00 забрать заказ».";
 }
 
 async function recordFinanceDrafts(
@@ -221,22 +223,22 @@ async function recordFinanceDrafts(
       : undefined;
     if (draft.account && !account)
       return localized(
-        `Счёт «${draft.account}» не найден. Доступны: ${balances.map((b) => b.name).join(", ") || "нет счетов"}.`,
-        `Account “${draft.account}” not found. Available: ${balances.map((b) => b.name).join(", ") || "none"}.`,
-        `ანგარიში „${draft.account}“ ვერ მოიძებნა.`,
+        `⚠️ Счёт «${draft.account}» не найден. Доступны: ${balances.map((b) => b.name).join(", ") || "нет счетов"}.`,
+        `⚠️ Account “${draft.account}” not found. Available: ${balances.map((b) => b.name).join(", ") || "none"}.`,
+        `⚠️ ანგარიში „${draft.account}“ ვერ მოიძებნა.`,
       );
     const currency = account?.currency ?? draft.currency;
     if (!currency)
       return localized(
-        "Уточните валюту или счёт, например «10 лари на BOG».",
-        "Specify a currency or account, e.g. “10 GEL to BOG”.",
-        "მიუთითეთ ვალუტა ან ანგარიში.",
+        "⚠️ Уточните валюту или счёт, например «10 лари на BOG».",
+        "⚠️ Specify a currency or account, e.g. “10 GEL to BOG”.",
+        "⚠️ მიუთითეთ ვალუტა ან ანგარიში.",
       );
     if (account && draft.currency && draft.currency !== account.currency)
       return localized(
-        `Счёт ${account.name} ведётся в ${account.currency}, а не в ${draft.currency}.`,
-        `Account ${account.name} is kept in ${account.currency}, not ${draft.currency}.`,
-        `ანგარიში ${account.name} იწარმოება ${account.currency}-ში.`,
+        `⚠️ Счёт ${account.name} ведётся в ${account.currency}, а не в ${draft.currency}.`,
+        `⚠️ Account ${account.name} is kept in ${account.currency}, not ${draft.currency}.`,
+        `⚠️ ანგარიში ${account.name} იწარმოება ${account.currency}-ში.`,
       );
     resolved.push({ draft, account, currency });
   }
@@ -272,11 +274,12 @@ async function recordFinanceDrafts(
       (Math.abs(minor) / 100).toFixed(2) +
       " " +
       currency;
+    const emoji = minor > 0 ? "💰" : "💸";
     lines.push(
       localized(
-        `${amountText}${account ? " на " + account.name : ""} · ${category ?? "Без категории"} · ${date.split("-").reverse().join(".")}`,
-        `${amountText}${account ? " to " + account.name : ""} · ${category ?? "Uncategorised"} · ${date}`,
-        `${amountText}${account ? " " + account.name + "-ზე" : ""} · ${category ?? "კატეგორიის გარეშე"} · ${date}`,
+        `${emoji} ${amountText}${account ? " на " + account.name : ""} · ${category ?? "Без категории"} · ${date.split("-").reverse().join(".")}`,
+        `${emoji} ${amountText}${account ? " to " + account.name : ""} · ${category ?? "Uncategorised"} · ${date}`,
+        `${emoji} ${amountText}${account ? " " + account.name + "-ზე" : ""} · ${category ?? "კატეგორიის გარეშე"} · ${date}`,
       ),
     );
   }
@@ -295,18 +298,18 @@ async function recordFinanceDrafts(
       );
       return b
         ? localized(
-            `Остаток ${a.name}: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
-            `Balance of ${a.name}: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
-            `${a.name}-ის ნაშთი: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
+            `💵 Остаток ${a.name}: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
+            `💵 Balance of ${a.name}: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
+            `💵 ${a.name}-ის ნაშთი: ${(b.balance / 100).toFixed(2)} ${a.currency}.`,
           )
         : "";
     })
     .filter(Boolean)
-    .join(" ");
+    .join("\n");
   const head =
     lines.length > 1
-      ? localized("Записал:\n", "Recorded:\n", "ჩავწერე:\n")
-      : localized("Записал ", "Recorded ", "ჩავწერე ");
+      ? localized("✅ Записал:\n", "✅ Recorded:\n", "✅ ჩავწერე:\n")
+      : localized("✅ Записал ", "✅ Recorded ", "✅ ჩავწერე ");
   return head + lines.join("\n") + (balanceText ? "\n" + balanceText : "");
 }
 

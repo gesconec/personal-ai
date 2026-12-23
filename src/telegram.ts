@@ -158,27 +158,42 @@ export async function telegram(
   let voice = false;
   if (!text && message.voice) {
     if (!config.TELEGRAM_BOT_TOKEN || !config.AI)
-      return send("Голосовые пока не настроены. Напиши текстом.");
+      return send("⚠️ Голосовые пока не настроены. Напиши текстом.");
     if (message.voice.duration > VOICE_MAX_SECONDS)
-      return send("Голосовое слишком длинное — до 5 минут.");
+      return send("⚠️ Голосовое слишком длинное — до 5 минут.");
     if ((message.voice.file_size ?? 0) > VOICE_MAX_BYTES)
-      return send("Голосовое слишком большое.");
+      return send("⚠️ Голосовое слишком большое.");
     const transcribed = await transcribeVoice(config, message.voice);
     if (!transcribed)
       return send(
-        "Не удалось распознать голосовое. Попробуй ещё раз или напиши текстом.",
+        "🎤 Не удалось распознать голосовое. Попробуй ещё раз или напиши текстом.",
       );
     text = transcribed;
     voice = true;
   }
   if (!text) return ack();
 
+  if (/^\/app(?:@\w+)?(?:\s|$)/i.test(text)) {
+    const url = new URL(req.url).origin + "/";
+    return Response.json(
+      {
+        method: "sendMessage",
+        chat_id: chat.id,
+        text: "📱 Открой Life OS как мини-приложение:",
+        reply_markup: {
+          inline_keyboard: [[{ text: "📱 Открыть Life OS", web_app: { url } }]],
+        },
+        reply_parameters: { message_id, allow_sending_without_reply: true },
+      },
+      { headers },
+    );
+  }
   if (/^\/(?:start|help)(?:@\w+)?(?:\s|$)/i.test(text))
     return send(
-      "Привет! Это ассистент Life OS. Напиши вопрос или то, что нужно запомнить. Наш диалог появится в разделе «Диалоги» на сайте.",
+      "👋 Привет! Это ассистент Life OS. Напиши вопрос или то, что нужно запомнить — диалог появится в разделе «Диалоги» на сайте.\n📱 Команда /app откроет приложение прямо в Telegram.",
     );
   if (text.length > 1000)
-    return send("Отправь сообщение длиной до 1000 символов.");
+    return send("⚠️ Отправь сообщение длиной до 1000 символов.");
 
   const [thread, key] = await Promise.all([
     stableId("life.telegram.thread." + owner),
@@ -198,11 +213,11 @@ export async function telegram(
     );
     if (!saved) return ack();
     const answer = String(saved.body);
-    return send(voice ? "Распознал: «" + text + "»\n\n" + answer : answer);
+    return send(voice ? "🎤 Распознал: «" + text + "»\n\n" + answer : answer);
   } catch (error) {
     if (error instanceof Failure && error.code === 422)
       return send(
-        "Похоже, в сообщении есть секрет. Убери его и отправь текст снова.",
+        "⚠️ Похоже, в сообщении есть секрет. Убери его и отправь текст снова.",
       );
     throw error;
   }

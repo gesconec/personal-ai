@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID as id } from "node:crypto";
 import { Local } from "./local.js";
-import { Memory, DailyLimit } from "./memory.js";
+import { Memory, DailyLimit, Failure } from "./memory.js";
 import { handle, ReminderScheduler, deepseek, searchWeb } from "./worker.js";
 import { backup, restore } from "./backup.js";
 import { telegram } from "./telegram.js";
+import { telegramLogin } from "./auth.js";
 import { type Dialogue } from "./life.js";
 import {
   deliverReminders,
@@ -622,6 +623,9 @@ test("a mixed message records finance entries and a calendar event together", as
   assert.match(body, /\+15\.00 GEL/);
   assert.match(body, /Календарь/);
   assert.match(body, /25\.12\.2026/);
+  assert.match(body, /✅/);
+  assert.match(body, /💰/);
+  assert.match(body, /📅/);
   const fin = await memory.rows(
     "SELECT json_extract(meta,'$.minor') AS minor,json_extract(meta,'$.wallet') AS wallet FROM messages WHERE active=1 AND json_extract(meta,'$.kind')='finance' ORDER BY rowid",
   );
@@ -888,6 +892,108 @@ test("respond answers record questions without a web search", async () => {
   } finally {
     globalThis.fetch = network;
   }
+});
+
+test("telegramLogin validates Mini App initData and issues a session", async () => {
+  const memory = new Memory(new Local());
+  const botToken = "123456:TEST-BOT-TOKEN",
+    ownerId = "7123";
+  const enc = new TextEncoder();
+  const hmac = async (key: Uint8Array<ArrayBuffer>, data: string) => {
+    const k = await crypto.subtle.importKey(
+      "raw",
+      key,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    return new Uint8Array(
+      await crypto.subtle.sign("HMAC", k, enc.encode(data)),
+    );
+  };
+  const hex = (b: Uint8Array) =>
+    Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  const makeInitData = async (fields: Record<string, string>) => {
+    const secret = await hmac(enc.encode("WebAppData"), botToken);
+    const dcs = Object.entries(fields)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => k + "=" + v)
+      .join("\n");
+    const hash = hex(await hmac(secret, dcs));
+    return new URLSearchParams({ ...fields, hash }).toString();
+  };
+  const user = JSON.stringify({ id: 7123, first_name: "Owner" });
+  const authDate = String(Math.floor(Date.now() / 1000));
+  const good = await makeInitData({
+    user,
+    auth_date: authDate,
+    query_id: "AAE",
+  });
+  const res = await telegramLogin(
+    memory,
+    { initData: good },
+    botToken,
+    ownerId,
+  );
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("set-cookie") ?? "", /__Host-life=[0-9a-f]{64}/);
+  const otherUser = await makeInitData({
+    user: JSON.stringify({ id: 9999 }),
+    auth_date: authDate,
+  });
+  await assert.rejects(
+    () => telegramLogin(memory, { initData: otherUser }, botToken, ownerId),
+    (e) => e instanceof Failure && e.code === 401,
+  );
+  const bad = good.replace(/hash=[0-9a-f]{64}/, "hash=" + "0".repeat(64));
+  await assert.rejects(
+    () => telegramLogin(memory, { initData: bad }, botToken, ownerId),
+    (e) => e instanceof Failure && e.code === 401,
+  );
+  const old = await makeInitData({
+    user,
+    auth_date: String(Math.floor(Date.now() / 1000) - 90000),
+  });
+  await assert.rejects(
+    () => telegramLogin(memory, { initData: old }, botToken, ownerId),
+    (e) => e instanceof Failure && e.code === 401,
+  );
+});
+
+test("Telegram /app returns a web_app button and confirmations use emojis", async () => {
+  const memory = new Memory(new Local(), {
+    respond: async () => ({ answer: "x", ids: [] }),
+  });
+  const config = {
+    TELEGRAM_OWNER_ID: "7123",
+    TELEGRAM_WEBHOOK_SECRET: "test-webhook-secret".repeat(2),
+  };
+  const res = await telegram(
+    new Request("https://life.test/v1/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "X-Telegram-Bot-Api-Secret-Token": config.TELEGRAM_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 1,
+        message: {
+          message_id: 1,
+          chat: { id: 7123, type: "private" },
+          from: { id: 7123, is_bot: false },
+          text: "/app",
+        },
+      }),
+    }),
+    config,
+    memory,
+    (req) => req.json(),
+  );
+  const reply = await res.json();
+  assert.equal(reply.method, "sendMessage");
+  assert.equal(
+    reply.reply_markup.inline_keyboard[0][0].web_app.url,
+    "https://life.test/",
+  );
 });
 
 function client(m: Memory) {

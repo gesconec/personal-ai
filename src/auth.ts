@@ -87,3 +87,75 @@ export async function session(m: Memory, req: Request, logout: boolean) {
   );
   if (!valid) throw new Failure(401);
 }
+
+// Telegram Mini App auto-login: validate initData signature, then issue a session.
+export async function telegramLogin(
+  m: Memory,
+  input: unknown,
+  botToken?: string,
+  ownerId?: string,
+) {
+  if (!botToken || !ownerId) throw new Failure(401);
+  const { initData } = z
+    .strictObject({ initData: z.string().trim().min(1).max(4096) })
+    .parse(input);
+  const params = new URLSearchParams(initData);
+  const providedHash = params.get("hash");
+  if (!providedHash || !/^[0-9a-f]{64}$/.test(providedHash))
+    throw new Failure(401);
+  params.delete("hash");
+  const dataCheckString = [...params.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => k + "=" + v)
+    .join("\n");
+  const enc = new TextEncoder();
+  const hmacKey = await crypto.subtle.importKey(
+    "raw",
+    enc.encode("WebAppData"),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const secret = await crypto.subtle.sign(
+    "HMAC",
+    hmacKey,
+    enc.encode(botToken),
+  );
+  const signKey = await crypto.subtle.importKey(
+    "raw",
+    secret,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    signKey,
+    enc.encode(dataCheckString),
+  );
+  const computed = Array.from(new Uint8Array(sig), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+  if (computed !== providedHash) throw new Failure(401);
+  const authDate = Number(params.get("auth_date"));
+  if (!authDate || Math.abs(Date.now() / 1000 - authDate) > 86400)
+    throw new Failure(401);
+  let user: { id?: unknown };
+  try {
+    user = JSON.parse(params.get("user") ?? "{}");
+  } catch {
+    throw new Failure(401);
+  }
+  if (String(user.id) !== ownerId) throw new Failure(401);
+  const session = random(32),
+    ttl = 7 * 86400;
+  await m.store.batch([
+    ["DELETE FROM web_auth WHERE expires<=?", m.now()],
+    [
+      "INSERT INTO web_auth VALUES('local',?,'session',?)",
+      await hash(session),
+      m.now() + ttl * 1000,
+    ],
+  ]);
+  return reply({ ok: true }, session, ttl);
+}
