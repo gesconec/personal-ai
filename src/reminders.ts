@@ -129,13 +129,23 @@ export async function interpretReminder(
     );
     [date, clock] = target.split("T");
   }
-  const kind = /просто напомни|отдельн\p{L}* напоминан/iu.test(query)
+  const explicitKind = /просто напомни|отдельн\p{L}* напоминан/iu.test(query)
     ? "reminder"
-    : /встреч|календар|событи|meeting|event|შეხვედრ/iu.test(query)
+    : /^(?:пожалуйста[, ]+)?(?:создай|добавь|поставь)\s+задач|\b(?:add|create) (?:a )?task\b/iu.test(
+          query,
+        )
+      ? "task"
+      : /в календарь|\bin (?:the )?calendar\b/iu.test(query)
+        ? "event"
+        : undefined;
+  const kind =
+    explicitKind ??
+    model?.kind ??
+    (/встреч|календар|событи|meeting|event|შეხვედრ/iu.test(query)
       ? "event"
       : /задач|task|დავალებ/iu.test(query)
         ? "task"
-        : (model?.kind ?? "reminder");
+        : "reminder");
   let title = query.replace(
     /^(?:пожалуйста[, ]+)?(?:просто\s+)?(?:напомни(?:\s+мне)?|remind me|შემახსენე)[,\s]+/iu,
     "",
