@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { filters, garage, ledger } from "./ledger.js";
 import {
   Memory,
   Failure,
@@ -63,6 +64,11 @@ const item = z.strictObject({
     .regex(/^[A-Z]{3}$/)
     .optional(),
   mileage: z.number().int().min(0).max(99999999).optional(),
+  vehicle: uuid.optional(),
+  wallet: z.string().trim().min(1).max(64).optional(),
+  plate: z.string().trim().max(32).optional(),
+  year: z.number().int().min(1886).max(2100).optional(),
+  former: z.boolean().optional(),
   progress: z.number().int().min(0).max(100).optional(),
 });
 const project = "owner_id='local' AND external_id NOT LIKE 'smoke-e5-%'";
@@ -257,15 +263,35 @@ export async function life(
         next: entries.length > 80 ? entries[79].cursor : null,
       };
     }
+    case "garage": {
+      z.strictObject({}).parse(data);
+      return garage(m);
+    }
     case "list": {
-      const { before, section, thread } = z
+      const {
+        before,
+        section,
+        thread,
+        filter: selection,
+      } = z
         .strictObject({
+          filter: filters.optional(),
           section: view.optional(),
           thread: uuid.optional(),
           before: z.number().int().positive().optional(),
         })
         .parse(data);
       const saved = await currentSettings(m);
+      if (section === "finance") {
+        const { entries, ...report } = await ledger(m, selection ?? {}, before);
+        return {
+          ...report,
+          ...(await garage(m)),
+          items: entries.map(format),
+          settings: parseSettings(saved),
+          version: saved?.id ?? null,
+        };
+      }
       const filter = thread
         ? " AND json_extract(meta,'$.thread')=?"
         : section === "memory"
@@ -287,6 +313,7 @@ export async function life(
       );
       return {
         items: rows.slice(0, 80).map(format),
+        ...(section === "car" ? await garage(m) : {}),
         next: rows.length > 80 ? rows[79].cursor : null,
         settings: parseSettings(saved),
         version: saved?.id ?? null,
@@ -340,6 +367,16 @@ export async function life(
       } = item.parse(data);
       if (meta.kind === "finance" && (!meta.minor || !meta.currency))
         throw new Failure(400);
+      if (
+        meta.kind !== "finance" &&
+        (meta.vehicle || meta.wallet || meta.minor != null || meta.currency)
+      )
+        throw new Failure(400);
+      if (meta.kind !== "car" && (meta.plate || meta.year || meta.former))
+        throw new Failure(400);
+      if (meta.vehicle && Number(meta.minor) > 0) throw new Failure(400);
+      if (meta.mileage != null && meta.kind !== "car" && !meta.vehicle)
+        throw new Failure(400);
       if (meta.kind === "event" && !meta.date) throw new Failure(400);
       let stored = JSON.stringify(meta);
       if (revision) {
@@ -347,7 +384,24 @@ export async function life(
           "SELECT meta FROM messages WHERE " + project + " AND id=?",
           revision,
         );
-        if (old && format(old).meta.kind === "user" && meta.kind === "memory") {
+        if (old && format(old).meta.kind === "car" && meta.kind === "car") {
+          stored = JSON.stringify({
+            ...meta,
+            assetId: format(old).meta.assetId ?? revision,
+          });
+        } else if (
+          old &&
+          format(old).meta.kind !== meta.kind &&
+          [format(old).meta.kind, meta.kind].some(
+            (k) => k === "car" || k === "finance",
+          )
+        ) {
+          throw new Failure(409);
+        } else if (
+          old &&
+          format(old).meta.kind === "user" &&
+          meta.kind === "memory"
+        ) {
           stored = JSON.stringify({
             ...meta,
             kind: "user",
@@ -380,10 +434,10 @@ export async function life(
       const chain =
         "WITH RECURSIVE versions(id,revision) AS (SELECT id,revision FROM messages WHERE " +
         project +
-        " AND id=? AND active=1 AND coalesce(json_extract(meta,'$.kind'),'memory')<>'settings' UNION ALL SELECT m.id,m.revision FROM messages m JOIN versions v ON v.revision=m.id) ";
+        " AND id=? AND active=1 AND coalesce(json_extract(meta,'$.kind'),'memory')<>'settings' AND NOT EXISTS (SELECT 1 FROM messages f WHERE f.active=1 AND json_extract(f.meta,'$.vehicle')=coalesce(json_extract(messages.meta,'$.assetId'),messages.id)) UNION ALL SELECT m.id,m.revision FROM messages m JOIN versions v ON v.revision=m.id) ";
       const affected =
         " WHERE id IN (SELECT id FROM versions) OR json_extract(meta,'$.parent') IN (SELECT id FROM versions) OR EXISTS (SELECT 1 FROM json_each(messages.meta,'$.refs') WHERE value IN (SELECT id FROM versions))";
-      await m.store.batch([
+      const result = await m.store.batch([
         [
           chain +
             "INSERT OR IGNORE INTO tombstones SELECT owner_id,id,external_id FROM messages" +
@@ -391,7 +445,9 @@ export async function life(
           id,
         ],
         [chain + "DELETE FROM messages" + affected, id],
+        ["SELECT id FROM messages WHERE id=? AND active=1", id],
       ]);
+      if (result[2].length) throw new Failure(423);
       return { ok: true };
     }
     case "talk":

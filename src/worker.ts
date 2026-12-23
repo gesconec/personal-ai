@@ -240,6 +240,18 @@ export async function handle(
       );
     }
     if (!admin) memory.web = true;
+    if (path === "/v1/memory/deletions" || path === "/v1/memory/corrections") {
+      const { id } = z.object({ id: uuid }).parse(data);
+      if (
+        (
+          await memory.rows(
+            "SELECT id FROM messages WHERE id=? AND json_extract(meta,'$.kind') IN ('car','finance')",
+            id,
+          )
+        ).length
+      )
+        throw new Failure(409);
+    }
     switch (path) {
       case "/v1/messages":
         return reply(await memory.save(data));

@@ -51,6 +51,32 @@ try {
     (await call("memory/search", { query: "Orel" })).sources.length,
     0,
   );
+  const car = await call("life/save", {
+    key: crypto.randomUUID(),
+    private: true,
+    kind: "car",
+    body: "Синтетика",
+    mileage: 1100,
+  });
+  const expense = await call("life/save", {
+    key: crypto.randomUUID(),
+    private: true,
+    kind: "finance",
+    body: "ТО",
+    vehicle: car.id,
+    mileage: 1400,
+    currency: "GEL",
+    minor: -1234,
+  });
+  const report = await call("life/list", {
+    section: "finance",
+    filter: { vehicle: car.id },
+  });
+  assert.equal(report.cars[0].odometer, 1400);
+  assert.equal(report.totals[0].spent, 1234);
+  await call("life/delete", { id: expense.id });
+  await call("life/delete", { id: car.id });
+  assert.equal((await call("life/garage", {})).cars.length, 0);
   console.log("Local Worker D1 smoke passed");
 } finally {
   await mf.dispose();

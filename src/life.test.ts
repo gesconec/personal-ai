@@ -37,6 +37,119 @@ function client(m: Memory) {
   };
   return { request, post };
 }
+test("car expenses survive renaming, correct the odometer and block orphan links", async () => {
+  const db = new Local(),
+    m = new Memory(db),
+    { post, request } = client(m);
+  const vehicle = {
+    kind: "car",
+    key: id(),
+    private: true,
+    body: "Марс",
+    mileage: 120000,
+    year: 2020,
+  };
+  const car = await post("life/save", vehicle);
+  const oil = {
+    key: id(),
+    kind: "finance",
+    body: "Масло",
+    folder: "ТО",
+    wallet: "Карта",
+    minor: -18000,
+    currency: "GEL",
+    private: true,
+    vehicle: car.id,
+    mileage: 125000,
+    date: "2026-09-10",
+  };
+  const first = await post("life/save", oil);
+  assert.equal((await post("life/save", oil)).id, first.id);
+  const renamed = await post("life/save", {
+    ...vehicle,
+    key: id(),
+    body: "Марс II",
+    revision: car.id,
+  });
+  const info = await post("life/garage");
+  assert.equal(info.cars[0].label, "Марс II");
+  assert.equal(info.cars[0].history[0].spent, 18000);
+  assert.equal(info.cars[0].odometer, 125000);
+  const updated = await post("life/save", {
+    ...oil,
+    revision: first.id,
+    key: id(),
+    minor: -17998,
+    mileage: 124000,
+  });
+  const page = await post("life/list", {
+    section: "finance",
+    filter: { vehicle: car.id, wallet: "Карта", month: "2026-09" },
+  });
+  assert.equal(page.items.length, 1);
+  assert.equal(page.totals[0].spent, 17998);
+  assert.equal(page.cars[0].odometer, 124000);
+  assert.equal(page.expenses[0].category, "ТО");
+  assert.equal(
+    (await request("life/delete", { id: renamed.id }, "owner")).status,
+    423,
+  );
+  assert.equal(
+    (await request("life/save", { ...oil, key: id(), vehicle: id() }, "owner"))
+      .status,
+    409,
+  );
+  assert.equal(
+    (await request("life/save", { ...oil, key: id(), minor: 100 }, "owner"))
+      .status,
+    400,
+  );
+  const secret = randomBytes(32),
+    restored = new Local();
+  await restore(restored, await backup(db, secret), secret, db);
+  assert.deepEqual(
+    await client(new Memory(restored)).post("life/garage"),
+    await post("life/garage"),
+  );
+  await post("life/delete", { id: updated.id });
+  assert.equal((await post("life/garage")).cars[0].odometer, 120000);
+  await post("life/delete", { id: renamed.id });
+  assert.equal((await post("life/garage")).cars.length, 0);
+});
+test("finance totals include older pages and isolate months, accounts and currencies", async () => {
+  const { post } = client(new Memory(new Local()));
+  const item = {
+    kind: "finance",
+    private: true,
+    body: "Тест",
+    currency: "GEL",
+    minor: -101,
+    wallet: "Банк",
+    date: "2026-01-01",
+  };
+  for (let i = 0; i < 81; i++) await post("life/save", { ...item, key: id() });
+  await post("life/save", { ...item, key: id(), minor: 31000 });
+  await post("life/save", { ...item, key: id(), currency: "USD", minor: 123 });
+  await post("life/save", { ...item, key: id(), wallet: "Другой" });
+  await post("life/save", { ...item, key: id(), date: "2026-02-01" });
+  const filter = { month: "2026-01", wallet: "Банк" };
+  const page = await post("life/list", { section: "finance", filter });
+  assert.deepEqual(page.totals, [
+    { currency: "GEL", income: 31000, spent: 8181, entries: 82 },
+    { currency: "USD", income: 123, spent: 0, entries: 1 },
+  ]);
+  assert.equal(page.items.length, 80);
+  const next = await post("life/list", {
+    section: "finance",
+    filter,
+    before: page.next,
+  });
+  assert.equal(next.items.length, 3);
+  assert.equal(
+    new Set([...page.items, ...next.items].map((r) => r.id)).size,
+    83,
+  );
+});
 test("one-use login, expiry, origin, admin boundary and session revocation", async () => {
   let now = Date.now();
   const { request, post } = client(new Memory(new Local(), {}, () => now));

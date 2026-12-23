@@ -10,6 +10,11 @@ import { handle } from "../dist/worker.js";
 const m = new Memory(new Local());
 const secret = randomBytes(32).toString("hex");
 const types = {
+  "/sw.js": "text/javascript",
+  "/manifest.webmanifest": "application/manifest+json",
+  "/icon-180.png": "image/png",
+  "/icon-192.png": "image/png",
+  "/icon-512.png": "image/png",
   "/index.html": "text/html",
   "/app.js": "text/javascript",
   "/style.css": "text/css",
@@ -17,7 +22,12 @@ const types = {
   "/icons.svg": "image/svg+xml",
   "/dawn.svg": "image/svg+xml",
 };
+let disconnected = false;
 const server = createServer(async (req, res) => {
+  if (disconnected) {
+    req.socket.destroy();
+    return;
+  }
   const name = req.url === "/" ? "/index.html" : req.url;
   if (name.startsWith("/v1/")) {
     const chunks = [];
@@ -89,6 +99,35 @@ try {
   };
   await page.goto(base);
   await visible("#login");
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.ready;
+  });
+  const devtools = await page.context().newCDPSession(page);
+  const manifest = await devtools.send("Page.getAppManifest");
+  assert.equal(manifest.errors.length, 0, JSON.stringify(manifest.errors));
+  assert.equal(JSON.parse(manifest.data).display, "standalone");
+  for (const size of [180, 192, 512]) {
+    assert.equal(
+      await page.evaluate(async (size) => {
+        const img = new Image();
+        img.src = "/icon-" + size + ".png";
+        await img.decode();
+        return img.naturalWidth;
+      }, size),
+      size,
+    );
+  }
+  await page.reload();
+  await visible("#login");
+  assert.ok(await page.evaluate(() => !!navigator.serviceWorker.controller));
+  disconnected = true;
+  await page.reload();
+  await visible('h1:has-text("Life OS")');
+  await visible('p:has-text("Нет соединения")');
+  disconnected = false;
+  await click('a[href="/"]');
+  await visible("#login");
+  assert.deepEqual(await page.evaluate(() => caches.keys()), []);
   await snapshot("login");
   const code = await (
     await handle(
@@ -104,6 +143,52 @@ try {
   await click("#login button");
   await visible(".hero");
   await snapshot("home");
+  await act("page:other");
+  await act("page:car");
+  await act("new:car");
+  await one("#edit [name=body]").fill("Лира S");
+  await one("[name=year]").fill("2017");
+  await one("[name=mileage]").fill("121700");
+  await click("#edit button");
+  await visible(".vehicle");
+  await click('[data-act^="cost:"]');
+  await one("[name=amount]").fill("180,15");
+  await one("#edit [name=folder]").fill("Замена масла");
+  await one("#edit [name=wallet]").fill("Карта");
+  await one("#edit [name=mileage]").fill("125000");
+  await click("#edit button");
+  await visible('.vehicle:has-text("180,15")');
+  assert.match(await one(".reading").innerText(), /125\s000/);
+  await snapshot("garage");
+  await click('[data-act^="expenses:"]');
+  await visible('.balance:has-text("180,15")');
+  await click(".balance summary");
+  await visible('.balance details:has-text("Замена масла")');
+  await act("clear");
+  await page.waitForSelector(
+    "#ledger [name=vehicle] option:checked[value='']",
+    { state: "attached" },
+  );
+  await act("new:finance");
+  await one("#edit [name=direction]").selectOption("in");
+  await one("#edit [name=amount]").fill("1000.20");
+  await one("#edit [name=body]").fill("Вознаграждение");
+  await click("#edit button");
+  await visible('.balance h2:has-text("820,05")');
+  await one("#ledger [name=wallet]").selectOption("Карта");
+  await click("#ledger .primary");
+  await visible('.balance h2:has-text("180,15")');
+  await click(".balance summary");
+  await snapshot("finance");
+  await page.setViewportSize({ width: 375, height: 812 });
+  await snapshot("phone-finance");
+  await act("new:finance");
+  await visible("#edit");
+  await snapshot("phone-cost");
+  await act("close");
+  await page.setViewportSize({ width: 1340, height: 900 });
+  await act("page:home");
+  await visible(".hero");
   await act("new:note");
   await one("[name=body]").fill("Проверка Ёж-372 <b>текст</b>");
   await one("[name=private]").check();

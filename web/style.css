@@ -396,6 +396,96 @@ header {
 .heading h1 {
   overflow-wrap: anywhere;
 }
+.ledger {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: end;
+  margin-bottom: 20px;
+}
+.ledger label {
+  flex: 1 1 148px;
+  min-width: 0;
+}
+.ledger select,
+.ledger input,
+#edit select,
+#edit input:not([type="checkbox"]) {
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+}
+.balance,
+.vehicle {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.finances .balance:only-child {
+  grid-column: 1/-1;
+}
+.card.balance h2 {
+  font-size: 30px;
+  margin: 6px 0 16px;
+  letter-spacing: -1px;
+}
+.balance .two > div,
+.reading {
+  background: var(--bg);
+  padding: 12px 15px;
+  border-radius: 14px;
+  display: grid;
+  gap: 4px;
+}
+.balance .two b,
+.reading b {
+  font-size: 18px;
+}
+.balance details {
+  margin-top: 16px;
+}
+.balance summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 550;
+}
+.balance details .between {
+  margin: 12px 0 0;
+  gap: 8px;
+}
+.balance progress {
+  height: 9px;
+}
+.credit {
+  color: #11805f;
+}
+.debit {
+  color: #bd4056;
+}
+:root[data-theme="dark"] .credit {
+  color: #71dbc0;
+}
+:root[data-theme="dark"] .debit {
+  color: #ff9ca8;
+}
+.vehicle .car-title {
+  font-size: 21px;
+  font-weight: 650;
+  padding: 10px 0;
+  max-width: 100%;
+  justify-content: space-between;
+  width: 100%;
+}
+.vehicle .reading {
+  margin: 16px 0;
+}
+.vehicle .section {
+  margin: 18px 0 0;
+}
+.record .price {
+  max-width: 48%;
+  overflow-wrap: anywhere;
+}
 .section {
   margin: 24px 0 12px;
 }
@@ -859,6 +949,33 @@ progress {
 }
 [hidden] {
   display: none !important;
+}
+@media (display-mode: standalone) {
+  main,
+  .login {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: max(36px, env(safe-area-inset-bottom));
+  }
+  aside {
+    padding-top: max(29px, env(safe-area-inset-top));
+    padding-bottom: max(21px, env(safe-area-inset-bottom));
+  }
+  .composer {
+    bottom: max(16px, env(safe-area-inset-bottom));
+  }
+}
+@media (max-width: 500px) {
+  .ledger {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .ledger label:nth-child(3) {
+    grid-column: 1/-1;
+  }
+  #linked {
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  }
 }
 h1,
 h2,

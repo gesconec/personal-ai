@@ -212,6 +212,7 @@ export class Memory {
       [
         "INSERT INTO messages(owner_id,id,external_id,body,created,private,revision,meta) SELECT 'local',?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM tombstones WHERE external_id=? OR id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=? AND active=1 AND private<=?)) " +
           "AND (json_extract(?,'$.parent') IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=json_extract(?,'$.parent') AND active=1)) " +
+          "AND (json_extract(?,'$.vehicle') IS NULL OR EXISTS(SELECT 1 FROM messages WHERE active=1 AND json_extract(meta,'$.kind')='car' AND coalesce(json_extract(meta,'$.assetId'),id)=json_extract(?,'$.vehicle'))) " +
           "AND NOT EXISTS(SELECT 1 FROM json_each(?,'$.refs') ref WHERE NOT EXISTS(SELECT 1 FROM messages WHERE id=ref.value AND active=1 AND private=0)) ON CONFLICT(owner_id,external_id) DO NOTHING",
         id,
         key,
@@ -225,6 +226,8 @@ export class Memory {
         revision,
         revision,
         allowShare ? 1 : priv,
+        meta,
+        meta,
         meta,
         meta,
         meta,
