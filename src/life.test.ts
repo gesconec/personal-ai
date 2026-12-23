@@ -394,6 +394,42 @@ test("finance actions record income and expenses from chat and keep dialogue con
   assert.ok(last.history.some((h) => h.kind === "assistant"));
 });
 
+test("a single message can record several finance operations to different accounts", async () => {
+  const memory = new Memory(new Local(), {}, () => Date.UTC(2026, 11, 5, 10));
+  const { post } = client(memory);
+  const book = await post("life/garage");
+  await post("life/book", {
+    key: id(),
+    version: book.bookVersion,
+    value: {
+      ...book.book,
+      assistantAccess: true,
+      openings: [
+        { name: "BOG", currency: "GEL", opening: 0 },
+        { name: "Наличные", currency: "GEL", opening: 0 },
+      ],
+    },
+  });
+  const reply = await post("life/talk", {
+    thread: id(),
+    key: id(),
+    query: "Добавь 100 лари в BOG и 40 лари в наличные",
+  });
+  const body = (await post("life/versions", { id: reply.id }))[0].body;
+  assert.match(body, /\+100\.00 GEL/);
+  assert.match(body, /\+40\.00 GEL/);
+  assert.match(body, /BOG/);
+  assert.match(body, /Наличные/);
+  const rows = await memory.rows(
+    "SELECT json_extract(meta,'$.minor') AS minor,json_extract(meta,'$.wallet') AS wallet FROM messages WHERE active=1 AND json_extract(meta,'$.kind')='finance' ORDER BY rowid",
+  );
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].minor, 10000);
+  assert.equal(rows[0].wallet, "BOG");
+  assert.equal(rows[1].minor, 4000);
+  assert.equal(rows[1].wallet, "Наличные");
+});
+
 test("Telegram accepts only authenticated owner DMs and records one reply on redelivery", async () => {
   const memory = new Memory(new Local(), {
     respond: async () => ({ answer: "Париж", ids: [] }),

@@ -171,29 +171,24 @@ const mentions = (text: string, name: string) =>
     "iu",
   ).test(text);
 
-export async function interpretFinanceAction(
-  query: string,
-  now: number,
-  zone: string,
+function parseFinanceSegment(
+  text: string,
   accounts: { name: string; currency: string }[],
   categories: { in: string[]; out: string[] },
-  planner?: FinancePlanner,
-): Promise<FinanceActionDraft | null> {
-  const text = query.normalize("NFKC");
-  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(
-    now,
-  );
+  today: string,
+  carry: { direction: "in" | "out"; currency: string | null } | null,
+): FinanceActionDraft | null {
   const amountText = text.match(/\d+(?:[.,]\d{1,2})?/)?.[0];
   const amount = amountText ? Number(amountText.replace(",", ".")) : null;
+  if (amount == null) return null;
   const currencyHit = currencyWords.find(([re]) => re.test(text));
-  const currency = currencyHit?.[1] ?? null;
   const currencyText = currencyHit ? text.match(currencyHit[0])?.[0] : null;
   const direction =
     /расход|потратил|оплатил|купил|заплатил|отдал|снял|spent|paid|bought|withdraw|დავხარჯ|გადავიხად/iu.test(
       text,
     )
       ? "out"
-      : "in";
+      : (carry?.direction ?? "in");
   const knownAccount =
     accounts
       .filter((a) => mentions(text, a.name.normalize("NFKC")))
@@ -213,6 +208,8 @@ export async function interpretFinanceAction(
       );
     if (candidate && !isCategory) accountName = candidate;
   }
+  const currency =
+    currencyHit?.[1] ?? carry?.currency ?? knownAccount?.currency ?? null;
   const labels = direction === "in" ? categories.in : categories.out;
   const category =
     labels
@@ -226,21 +223,6 @@ export async function interpretFinanceAction(
     if (/вчера|yesterday|გუშინ/iu.test(dayWord))
       day.setUTCDate(day.getUTCDate() - 1);
     date = day.toISOString().slice(0, 10);
-  }
-  let model: FinanceActionDraft | null = null;
-  if (planner && (!amount || (!currency && !accountName))) {
-    try {
-      const parsed = await planner({
-        query,
-        now: today,
-        zone,
-        accounts: accounts.map(({ name, currency }) => ({ name, currency })),
-        categories,
-      });
-      if (parsed) model = financeActionDraft.parse(parsed);
-    } catch {
-      // Local parsing remains available without the model.
-    }
   }
   const verb = text.match(
     /(?:добавь|добавить|внеси|внести|запиши|записать|начисли|получил|заработал|потратил|оплатил|купил|заплатил|отдал|положил|снял|вернул|\badd\b|\bspent\b|\bpaid\b|\bbought\b|\bearned\b|\breceived\b|დამატე|დავხარჯე|გადავიხადე|მივიღე)/iu,
@@ -270,15 +252,101 @@ export async function interpretFinanceAction(
       .trim()
       .slice(0, 240) || (direction === "in" ? "Доход" : "Расход");
   const parsed = financeActionDraft.safeParse({
-    amount: amount ?? model?.amount,
-    currency: currency ?? model?.currency ?? knownAccount?.currency ?? null,
-    direction: model && !amount ? model.direction : direction,
-    account: accountName ?? model?.account ?? null,
-    category: category ?? model?.category ?? null,
-    note: model?.note || note,
-    date: date ?? model?.date ?? null,
+    amount,
+    currency,
+    direction,
+    account: accountName,
+    category,
+    note,
+    date,
   });
   return parsed.success ? parsed.data : null;
+}
+
+export async function interpretFinanceAction(
+  query: string,
+  now: number,
+  zone: string,
+  accounts: { name: string; currency: string }[],
+  categories: { in: string[]; out: string[] },
+  planner?: FinancePlanner,
+): Promise<FinanceActionDraft | null> {
+  const text = query.normalize("NFKC");
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(
+    now,
+  );
+  const local = parseFinanceSegment(text, accounts, categories, today, null);
+  if (planner && (!local || (!local.currency && !local.account))) {
+    try {
+      const parsed = await planner({
+        query,
+        now: today,
+        zone,
+        accounts: accounts.map(({ name, currency }) => ({ name, currency })),
+        categories,
+      });
+      if (parsed) {
+        const model = financeActionDraft.parse(parsed);
+        if (!local) return model;
+        return financeActionDraft.parse({
+          amount: local.amount,
+          currency: local.currency ?? model.currency,
+          direction: local.direction,
+          account: local.account ?? model.account,
+          category: local.category ?? model.category,
+          note: model.note || local.note,
+          date: local.date ?? model.date,
+        });
+      }
+    } catch {
+      // Local parsing remains available without the model.
+    }
+  }
+  return local;
+}
+
+export async function interpretFinanceActions(
+  query: string,
+  now: number,
+  zone: string,
+  accounts: { name: string; currency: string }[],
+  categories: { in: string[]; out: string[] },
+  planner?: FinancePlanner,
+): Promise<FinanceActionDraft[]> {
+  const text = query.normalize("NFKC");
+  const segments = text
+    .split(/\s+(?:и|and|плюс|plus)\s+|\s*[,;]\s*/iu)
+    .filter((s) => /\d/.test(s));
+  if (segments.length <= 1) {
+    const single = await interpretFinanceAction(
+      query,
+      now,
+      zone,
+      accounts,
+      categories,
+      planner,
+    );
+    return single ? [single] : [];
+  }
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(
+    now,
+  );
+  const drafts: FinanceActionDraft[] = [];
+  let carry: { direction: "in" | "out"; currency: string | null } | null = null;
+  for (const segment of segments) {
+    const draft = parseFinanceSegment(
+      segment,
+      accounts,
+      categories,
+      today,
+      carry,
+    );
+    if (draft) {
+      drafts.push(draft);
+      carry = { direction: draft.direction, currency: draft.currency };
+    }
+  }
+  return drafts;
 }
 
 const monthNames = [
