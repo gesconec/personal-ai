@@ -188,6 +188,7 @@ async function api(path, body = {}) {
   return response.json();
 }
 function login() {
+  backStack.length = 0;
   accounts = {};
   selection = {};
   modal.close();
@@ -800,6 +801,7 @@ function render() {
   if (page === "chat") window.scrollTo(0, document.body.scrollHeight);
 }
 function popup(label, content) {
+  delete modal.dataset.dirty;
   modal.innerHTML =
     '<div class="between"><h2>' +
     esc(label) +
@@ -1162,15 +1164,30 @@ async function persist(r, changes) {
   render();
 }
 let navSeq = 0;
-async function navigate(k, filter = {}) {
+const backStack = [];
+async function navigate(k, filter = {}, restore = false) {
   const seq = ++navSeq;
   modal.close();
+  const previous = {
+    page,
+    filter: structuredClone(selection),
+    thread,
+    scroll: window.scrollY,
+  };
   const data = await api("list", {
     section: keys.includes(k) ? k : undefined,
     filter: k === "finance" ? filter : undefined,
     thread: k === "chat" ? thread : undefined,
   });
   if (seq !== navSeq) return;
+  if (
+    !restore &&
+    (previous.page !== k ||
+      JSON.stringify(previous.filter) !== JSON.stringify(filter))
+  ) {
+    backStack.push(previous);
+    if (backStack.length > 100) backStack.shift();
+  }
   selection = filter;
   if (data.cars) accounts = data;
   rows = data.items;
@@ -1213,6 +1230,7 @@ async function act(action) {
     case "page":
       return navigate(key);
     case "menu":
+      if ($(".shade") || !$("aside") || modal.open) return;
       $("aside").classList.add("open");
       root.insertAdjacentHTML(
         "beforeend",
@@ -1236,9 +1254,26 @@ async function act(action) {
       );
     case "close":
       return modal.close();
-    case "thread":
-      thread = key || id();
-      return navigate("chat");
+    case "thread": {
+      const oldThread = thread;
+      const nextThread = key || id();
+      if (page === "chat" && oldThread !== nextThread) {
+        backStack.push({
+          page,
+          filter: structuredClone(selection),
+          thread: oldThread,
+          scroll: window.scrollY,
+        });
+      }
+      thread = nextThread;
+      if (page !== "chat") {
+        await navigate("chat");
+        if (backStack.length)
+          backStack[backStack.length - 1].thread = oldThread;
+        return;
+      }
+      return navigate("chat", {}, true);
+    }
     case "tick":
       return persist(r, { done: !r.meta.done });
     case "edit":
@@ -1526,6 +1561,7 @@ document.addEventListener("submit", async (event) => {
   }
 });
 document.addEventListener("input", (e) => {
+  if (modal.open && e.target.closest("form")) modal.dataset.dirty = "true";
   if (e.target.id === "filter")
     for (const row of document.querySelectorAll("main .record"))
       row.hidden = !row.textContent
@@ -1553,6 +1589,88 @@ document.addEventListener("keydown", (e) => {
     e.target.form.requestSubmit();
   }
 });
+async function swipeBack() {
+  if (pending) return;
+  if (modal.open) {
+    if (
+      modal.dataset.dirty === "true" &&
+      !confirm("Закрыть окно и потерять несохранённые изменения?")
+    )
+      return;
+    modal.close();
+    return;
+  }
+  if ($(".shade")) return act("dismiss");
+  const previous = backStack.at(-1);
+  if (!previous) return;
+  const oldThread = thread;
+  thread = previous.thread;
+  try {
+    await navigate(previous.page, previous.filter, true);
+    backStack.pop();
+    window.scrollTo(0, previous.scroll);
+  } catch (e) {
+    thread = oldThread;
+    throw e;
+  }
+}
+let touchStart;
+document.addEventListener(
+  "touchstart",
+  (event) => {
+    if (
+      event.touches.length !== 1 ||
+      innerWidth > 760 ||
+      !document.querySelector("main")
+    ) {
+      touchStart = null;
+      return;
+    }
+    const t = event.touches[0];
+    const edge = Math.min(32, innerWidth / 10);
+    touchStart = {
+      x: t.clientX,
+      y: t.clientY,
+      time: Date.now(),
+      edge:
+        t.clientX <= edge
+          ? "left"
+          : t.clientX >= innerWidth - edge
+            ? "right"
+            : "",
+    };
+  },
+  { passive: true },
+);
+document.addEventListener(
+  "touchend",
+  (event) => {
+    const start = touchStart;
+    touchStart = null;
+    if (
+      !start?.edge ||
+      event.changedTouches.length !== 1 ||
+      Date.now() - start.time > 900 ||
+      pending
+    )
+      return;
+    const t = event.changedTouches[0],
+      dx = t.clientX - start.x,
+      dy = t.clientY - start.y;
+    if (Math.abs(dx) < 70 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if (start.edge === "left" && dx > 0 && !modal.open)
+      act("menu").catch(error);
+    if (start.edge === "right" && dx < 0) swipeBack().catch(error);
+  },
+  { passive: true },
+);
+document.addEventListener(
+  "touchcancel",
+  () => {
+    touchStart = null;
+  },
+  { passive: true },
+);
 modal.ondragstart = (e) => {
   const row = e.target.closest("[draggable=true]");
   if (row) e.dataTransfer.setData("text/plain", row.dataset.key);
