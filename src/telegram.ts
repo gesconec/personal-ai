@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { chatHtml } from "./chat-format.js";
 import { life } from "./life.js";
 import { Failure, type Memory } from "./memory.js";
 
@@ -148,17 +149,32 @@ export async function telegram(
   let key = originalKey;
   let retry = false;
 
-  const send = (answer: string) =>
-    Response.json(
+  const send = (answer: string, markdown = false) => {
+    const bounded = answer.slice(0, 4095).replace(/[\uD800-\uDBFF]$/u, "");
+    let formatted: string | undefined;
+    if (markdown) {
+      try {
+        const html = chatHtml(answer);
+        const visible = html
+          .replace(/<[^>]*>/gu, "")
+          .replace(/&(?:amp|lt|gt|quot|#39);/gu, "x");
+        formatted = visible.length <= 4096 ? html : chatHtml(bounded);
+      } catch {
+        // A malformed answer should still be delivered as plain text.
+      }
+    }
+    return Response.json(
       {
         method: "sendMessage",
         chat_id: chat.id,
-        text: Array.from(answer).slice(0, 4096).join(""),
+        text: formatted || bounded,
+        ...(formatted ? { parse_mode: "HTML" } : {}),
         link_preview_options: { is_disabled: true },
         reply_parameters: { message_id, allow_sending_without_reply: true },
       },
       { headers },
     );
+  };
 
   let text = message.text ?? "";
   let voice = false;
@@ -240,6 +256,7 @@ export async function telegram(
             "»\n\n" +
             answer
         : answer,
+      true,
     );
   } catch (error) {
     if (error instanceof Failure && error.code === 422)

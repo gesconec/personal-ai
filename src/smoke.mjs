@@ -3,6 +3,7 @@ import worker from "../.wrangler/check/worker.js";
 import { readFileSync } from "node:fs";
 import { pbkdf2Sync, randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
+import { chatHtml } from "../dist/chat-format.js";
 const key = randomBytes(32).toString("hex");
 const mf = await getPlatformProxy({
   configPath: "wrangler.local.jsonc",
@@ -92,6 +93,7 @@ try {
   };
   const originalFetch = globalThis.fetch;
   const calledModels = [];
+  const forecasts = [];
   globalThis.fetch = async (url, init) => {
     const host = new URL(String(url)).hostname;
     const sent = JSON.parse(init.body);
@@ -102,6 +104,8 @@ try {
       const probe = modelInput.check === true;
       assert.equal(init.headers["x-goog-api-key"], "synthetic-gemini-key");
       if (sent.tools) {
+        if (modelInput.query.includes("Погода"))
+          forecasts.push(modelInput.query);
         assert.deepEqual(sent.tools, [{ googleSearch: {} }]);
         assert.deepEqual(
           Object.keys(modelInput),
@@ -141,6 +145,10 @@ try {
                   },
                 ],
                 groundingSupports: [{ groundingChunkIndices: [1, 1, 8] }],
+                searchEntryPoint: {
+                  renderedContent:
+                    '<a href="https://www.google.com/search?q=Firefox">Firefox</a>',
+                },
               },
             },
           ],
@@ -154,7 +162,16 @@ try {
               parts: [
                 {
                   text: JSON.stringify(
-                    probe ? { ok: true } : { answer: "Ответ Gemini", ids: [] },
+                    probe
+                      ? { ok: true }
+                      : {
+                          answer: modelInput.lifeos
+                            ? modelInput.lifeos.rows
+                                .map((car) => `${car.model}, ${car.year}`)
+                                .join("; ")
+                            : "Ответ Gemini",
+                          ids: [],
+                        },
                   ),
                 },
               ],
@@ -249,7 +266,10 @@ try {
         TELEGRAM_WEBHOOK_SECRET: telegramSecret,
       },
     );
-    assert.match((await webhook.json()).text, /Ответ Gemini/);
+    const telegramReply = await webhook.json();
+    assert.match(telegramReply.text, /Ответ Gemini/);
+    assert.equal(telegramReply.parse_mode, "HTML");
+    assert.equal(telegramReply.link_preview_options.is_disabled, true);
     const { payload: rejected } = await callModelWorker("model", {
       action: "connect",
       provider: "openai",
@@ -306,6 +326,74 @@ try {
       "api.deepseek.com",
       "generativelanguage.googleapis.com",
     ]);
+    await callModelWorker("model", {
+      action: "connect",
+      provider: "gemini",
+      key: "synthetic-gemini-key",
+    });
+    const askThread = async (query, thread) => {
+      const { payload } = await callModelWorker("talk", {
+        query,
+        key: crypto.randomUUID(),
+        thread,
+      });
+      const { payload: history } = await callModelWorker("versions", {
+        id: payload.id,
+      });
+      return history[0].body;
+    };
+    const weatherThread = crypto.randomUUID();
+    for (const query of ["Погода в Тбилиси", "А завтра?", "А послезавтра?"])
+      assert.match(
+        await askThread(query, weatherThread),
+        /\[Firefox\]\(https:\/\/www\.google\.com\/search/u,
+      );
+    assert.deepEqual(forecasts, [
+      "Погода в Тбилиси",
+      "Погода в Тбилиси — А завтра?",
+      "Погода в Тбилиси — А послезавтра?",
+    ]);
+    const garageThread = crypto.randomUUID();
+    const vehicle = {
+      kind: "car",
+      private: true,
+      body: "Тестовый автомобиль",
+      year: 2018,
+    };
+    const { payload: car } = await callModelWorker("save", {
+      ...vehicle,
+      key: crypto.randomUUID(),
+    });
+    const { payload: secondCar } = await callModelWorker("save", {
+      ...vehicle,
+      body: "Второй автомобиль",
+      year: 2017,
+      key: crypto.randomUUID(),
+    });
+    const callsBeforeGarage = calledModels.length;
+    const currentCars = await askThread("Какая у меня машина?", garageThread);
+    assert.match(currentCars, /Тестовый автомобиль, 2018/u);
+    assert.match(currentCars, /Второй автомобиль, 2017/u);
+    const { payload: updatedCar } = await callModelWorker("save", {
+      ...vehicle,
+      revision: car.id,
+      year: 2022,
+      key: crypto.randomUUID(),
+    });
+    assert.match(await askThread("Какого она года?", garageThread), /2022/u);
+    assert.equal(calledModels.length, callsBeforeGarage);
+    await callModelWorker("delete", { id: updatedCar.id });
+    await callModelWorker("delete", { id: secondCar.id });
+    assert.equal(
+      chatHtml(
+        "# Заголовок\n- **Жирный** и *курсив*\n\`\`\`js\n<bad>\n\`\`\`\n[Сайт](https://example.test/?a=1&b=2)".replaceAll(
+          "\\`",
+          "`",
+        ),
+      ),
+      '<b>Заголовок</b>\n• <b>Жирный</b> и <i>курсив</i>\n<pre><code>&lt;bad&gt;</code></pre>\n<a href="https://example.test/?a=1&amp;b=2">Сайт</a>',
+    );
+    await callModelWorker("model", { action: "default" });
   } finally {
     globalThis.fetch = originalFetch;
   }

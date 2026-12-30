@@ -43,6 +43,7 @@ const types = {
   "/icon-512.png": "image/png",
   "/index.html": "text/html",
   "/app.js": "text/javascript",
+  "/chat-format.js": "text/javascript",
   "/finance.js": "text/javascript",
   "/library.js": "text/javascript",
   "/photo.js": "text/javascript",

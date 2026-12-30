@@ -169,16 +169,39 @@ async function savedPlan<T>(
     throw error;
   }
 }
+export const lifeReadModule = z.enum(["garage", "tasks", "calendar"]);
+type LifeReadModule = z.infer<typeof lifeReadModule>;
 export interface Dialogue {
-  (input: {
-    query: string;
-    preferences: unknown;
-    history: Row[];
-    evidence: Row[];
-    personal: boolean;
-    privateScope?: boolean;
-    finances?: NonNullable<Awaited<ReturnType<typeof financialContext>>>;
-  }): Promise<{ answer: string; ids: string[]; retryable?: boolean }>;
+  (
+    input: {
+      query: string;
+      preferences: unknown;
+      history: Row[];
+      evidence: Row[];
+      personal: boolean;
+      privateScope?: boolean;
+      finances?: NonNullable<Awaited<ReturnType<typeof financialContext>>>;
+    },
+    readLife?: (module: LifeReadModule) => Promise<Row[]>,
+  ): Promise<{
+    answer: string;
+    ids: string[];
+    retryable?: boolean;
+    usedLife?: boolean;
+    grounded?: boolean;
+    protectedLife?: boolean;
+  }>;
+}
+
+function readAssistantLife(m: Memory, module: LifeReadModule) {
+  if (module === "garage")
+    return m.rows(
+      "SELECT substr(body,1,120) AS model,private,json_extract(meta,'$.year') AS year,json_extract(meta,'$.mileage') AS mileage,json_extract(meta,'$.former') AS former FROM messages WHERE owner_id='local' AND active=1 AND json_extract(meta,'$.kind')='car' ORDER BY rowid DESC LIMIT 20",
+    );
+  return m.rows(
+    "SELECT substr(body,1,250) AS title,json_extract(meta,'$.date') AS date,json_extract(meta,'$.time') AS time,json_extract(meta,'$.done') AS done FROM messages WHERE owner_id='local' AND active=1 AND private=0 AND json_extract(meta,'$.kind')=? AND coalesce(json_extract(meta,'$.archived'),0)=0 ORDER BY coalesce(json_extract(meta,'$.date'),'9999') ASC,rowid DESC LIMIT 20",
+    module === "tasks" ? "task" : "event",
+  );
 }
 async function recordReminderDrafts(
   m: Memory,
@@ -436,7 +459,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     currentSettings(m),
     financialPermission(m),
     m.rows(
-      "SELECT substr(m.body,1,750) AS body,json_extract(m.meta,'$.kind') AS kind,json_extract(m.meta,'$.financialContext') AS finance,json_extract(m.meta,'$.memoryProject') AS project,p.body AS prompt FROM messages m LEFT JOIN messages p ON p.id=json_extract(m.meta,'$.parent') WHERE m.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind') IN ('user','assistant') AND m.external_id<>? ORDER BY m.rowid DESC LIMIT 8",
+      "SELECT substr(m.body,1,750) AS body,json_extract(m.meta,'$.kind') AS kind,json_extract(m.meta,'$.financialContext') AS finance,json_extract(m.meta,'$.grounded') AS grounded,json_extract(m.meta,'$.protectedLife') AS protectedLife,json_extract(m.meta,'$.memoryProject') AS project,p.body AS prompt FROM messages m LEFT JOIN messages p ON p.id=json_extract(m.meta,'$.parent') WHERE m.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind') IN ('user','assistant') AND m.external_id<>? ORDER BY coalesce(p.rowid,m.rowid) DESC,m.rowid DESC LIMIT 8",
       thread,
       ext,
     ),
@@ -472,10 +495,15 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   const history = conversation
     .filter(
       (row) =>
+        !row.protectedLife &&
         (financeAllowed || !isFinancial(row)) &&
         (!memoryProject || !row.project || row.project === memoryProject),
     )
-    .map(({ body, kind }) => ({ body, kind }));
+    .map(({ body, kind, grounded }) => ({
+      body,
+      kind,
+      ...(grounded ? { grounded } : {}),
+    }));
   const historyHasFinancialContext =
     financeAllowed && conversation.some(isFinancial);
   const requestTime = prior?.created
@@ -754,23 +782,30 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   );
   let offline = !respond;
   let retryable = false;
+  let grounded = false;
+  let protectedLife = false;
   let refs: string[] = [];
   if (respond) {
     try {
-      const result = await respond({
-        query,
-        preferences: prefs && {
-          name: prefs.name,
-          style: prefs.style,
-          language: prefs.language,
+      const result = await respond(
+        {
+          query,
+          preferences: prefs && {
+            name: prefs.name,
+            style: prefs.style,
+            language: prefs.language,
+          },
+          history: history.reverse(),
+          evidence,
+          personal: search.route !== "none" && search.route !== "error",
+          privateScope: !!memoryProject,
+          ...(finances ? { finances } : {}),
         },
-        history: history.reverse(),
-        evidence,
-        personal: search.route !== "none" && search.route !== "error",
-        privateScope: !!memoryProject,
-        ...(finances ? { finances } : {}),
-      });
+        (module) => readAssistantLife(m, module),
+      );
       retryable = result.retryable === true;
+      grounded = result.grounded === true;
+      protectedLife = result.protectedLife === true;
       const selected = evidence.filter((s) =>
         result.ids.includes(String(s.id)),
       );
@@ -789,7 +824,8 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
               query,
             )) &&
           search.route !== "none" &&
-          !refs.length);
+          !refs.length &&
+          !result.usedLife);
       answer =
         unsupported && search.route === "error"
           ? localized(
@@ -864,6 +900,8 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         ? { retryable: true, requestKey: key }
         : {}),
       ...(memoryProject ? { memoryProject } : {}),
+      ...(grounded ? { grounded: true } : {}),
+      ...(protectedLife ? { protectedLife: true } : {}),
       ...(finances || historyHasFinancialContext
         ? { financialContext: true }
         : {}),

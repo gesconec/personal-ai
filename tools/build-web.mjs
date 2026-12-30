@@ -1,5 +1,6 @@
 import { cpSync, readFileSync, writeFileSync } from "node:fs";
 cpSync("web", "dist/web", { recursive: true });
+cpSync("dist/chat-format.js", "dist/web/chat-format.js");
 const icons =
   "house sparkles search plus settings-2 settings notebook-pen brain circuit-board calendar-days wallet credit-card car-front users file-text list-checks inbox goal clock-3 ellipsis grid-2x2 arrow-up arrow-right arrow-left log-out moon sun monitor chevron-right x check trash-2 pencil pin lock-keyhole archive history menu circle circle-check chevron-down undo-2 grip-vertical arrow-down columns-2 eye eye-off message-circle panel-left sliders-horizontal calendar-plus folder-open list-filter badge-check book-open download rotate-ccw maximize-2 minimize-2 send-horizontal clipboard-list shield-check".split(
     " ",

@@ -1,4 +1,5 @@
 import { financeCharts, badge } from "./finance.js";
+import { chatHtml } from "./chat-format.js";
 import { directoryUI } from "./pickers.js";
 import { makeLibrary } from "./library.js";
 import { bindPhoto, displayPhoto, photoControl } from "./photo.js";
@@ -879,21 +880,7 @@ async function sectionData(payload) {
   return result;
 }
 function chatText(body) {
-  return body
-    .split(/(https?:\/\/[^\s<>]+[^\s<>.,!?;:])/g)
-    .map((part, index) => {
-      if (index % 2 === 0 || !URL.canParse(part)) return esc(part);
-      const url = new URL(part);
-      if (!["http:", "https:"].includes(url.protocol)) return esc(part);
-      return (
-        '<a href="' +
-        esc(url.href) +
-        '" target="_blank" rel="noopener noreferrer">' +
-        esc(part) +
-        "</a>"
-      );
-    })
-    .join("");
+  return chatHtml(body, true);
 }
 function chat() {
   const log = rows.filter((r) => r.meta.thread === thread).reverse();
