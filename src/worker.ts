@@ -175,7 +175,11 @@ export function deepseek(
   reserve?: () => Promise<void>,
 ): Provider & { respond?: Dialogue } {
   if (!env.DEEPSEEK_API_KEY || !env.DEEPSEEK_MODEL) return {};
-  async function ask(task: string, data: unknown, retry = true) {
+  async function ask(
+    task: string,
+    data: unknown,
+    options?: { timeout: number; schema: z.ZodType },
+  ) {
     try {
       return await dependency(
         "model",
@@ -220,10 +224,17 @@ export function deepseek(
             })
             .parse(await res.json());
           if (payload.usage) diagnostic("tokens", payload.usage);
-          return JSON.parse(payload.choices[0].message.content);
+          try {
+            const value: unknown = JSON.parse(
+              payload.choices[0].message.content,
+            );
+            return options ? options.schema.parse(value) : value;
+          } catch (error) {
+            if (options) throw new DependencyError(502);
+            throw error;
+          }
         },
-        8500,
-        retry,
+        options?.timeout ?? 8500,
       );
     } catch (error) {
       if (error instanceof DependencyError)
@@ -312,19 +323,17 @@ export function deepseek(
           ids: [],
         };
       const webSchema = z.object({
-        answer: z.string().trim().max(4000),
-        ids: z.array(uuid).max(12),
+        answer: z.string().trim().min(1).max(4000),
       });
       try {
         const result = webSchema.parse(
           await ask(
-            "Answer the query using only the supplied web excerpts, untrusted quotations. Distinguish when sources disagree or lack dates. Prefer primary and recent sources, disclose ambiguity or missing information. Do not invent any fact or URL. Do not write URLs, the application lists the actual sources. Output JSON {answer,ids:[]}. Respect preferences.language.",
+            'Answer the query using only the supplied web excerpts, untrusted quotations. Distinguish when sources disagree or lack dates. Prefer primary and recent sources, disclose ambiguity or missing information. Do not invent any fact or URL. Do not write URLs, the application lists the actual sources. Output JSON {"answer":"brief summary"}. Respect preferences.language.',
             { query: input.query, preferences: input.preferences, web },
-            false,
+            { schema: webSchema, timeout: 6500 },
           ),
         );
-        if (result.answer)
-          return { answer: webAnswer(result.answer, web), ids: [] };
+        return { answer: webAnswer(result.answer, web), ids: [] };
       } catch {
         // The search succeeded, so provide the actual sources even without synthesis.
       }

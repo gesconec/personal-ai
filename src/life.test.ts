@@ -2020,6 +2020,7 @@ test("web failure is retried with no model claim when the search never succeeded
 test("empty web results get a simpler query and links come only from returned sources", async () => {
   const original = globalThis.fetch;
   const queries: string[] = [];
+  let summaries = 0;
   const ai = deepseek({
     DEEPSEEK_API_KEY: "mock",
     DEEPSEEK_MODEL: "mock",
@@ -2042,13 +2043,16 @@ test("empty web results get a simpler query and links come only from returned so
                 ],
         });
       }
+      if (++summaries === 1)
+        return Response.json({
+          choices: [{ message: { content: "incomplete summary" } }],
+        });
       return Response.json({
         choices: [
           {
             message: {
               content: JSON.stringify({
                 answer: "Есть данные https://example.net/invented",
-                ids: [],
               }),
             },
           },
@@ -2064,6 +2068,7 @@ test("empty web results get a simpler query and links come only from returned so
     });
     assert.equal(queries.length, 2);
     assert.notEqual(queries[0], queries[1]);
+    assert.equal(summaries, 2);
     assert.match(result.answer, /example\.com\/source/);
     assert.doesNotMatch(result.answer, /example\.net/);
   } finally {
