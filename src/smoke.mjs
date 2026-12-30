@@ -74,6 +74,7 @@ try {
   assert.match(signedIn.headers.get("set-cookie"), /^__Host-life=/u);
   const configured = {
     ...env,
+    TAVILY_API_KEY: "synthetic-search-key",
     DEEPSEEK_MODEL: "deepseek-flash",
     DEEPSEEK_API_KEY: "synthetic-server-key",
     MODEL_SETTINGS_SECRET: randomBytes(32).toString("hex"),
@@ -97,8 +98,54 @@ try {
     calledModels.push(host);
     assert.equal(init.redirect, "manual");
     if (host === "generativelanguage.googleapis.com") {
-      const probe = sent.contents[0].parts[0].text.includes('"check"');
+      const modelInput = JSON.parse(sent.contents[0].parts[0].text);
+      const probe = modelInput.check === true;
       assert.equal(init.headers["x-goog-api-key"], "synthetic-gemini-key");
+      if (sent.tools) {
+        assert.deepEqual(sent.tools, [{ googleSearch: {} }]);
+        assert.deepEqual(
+          Object.keys(modelInput),
+          ["query", "language"].filter(
+            (name) => name === "query" || name in modelInput,
+          ),
+        );
+        assert.equal(sent.generationConfig.responseMimeType, undefined);
+        if (modelInput.query.includes("несовместимая"))
+          return Response.json(
+            {
+              error: {
+                message: "Google Search is not supported by this model",
+              },
+            },
+            { status: 400 },
+          );
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: "В новой версии Firefox обновили защиту от отслеживания.",
+                  },
+                ],
+              },
+              groundingMetadata: {
+                webSearchQueries: ["Firefox release notes"],
+                groundingChunks: [
+                  { web: { uri: "https://example.test/unused" } },
+                  {
+                    web: {
+                      uri: "https://example.test/notes",
+                      title: "Примечания к выпуску",
+                    },
+                  },
+                ],
+                groundingSupports: [{ groundingChunkIndices: [1, 1, 8] }],
+              },
+            },
+          ],
+        });
+      }
       assert.equal(sent.generationConfig.responseMimeType, "application/json");
       return Response.json({
         candidates: [
@@ -163,6 +210,24 @@ try {
       id: reply.id,
     });
     assert.equal(versions[0].body, "Ответ Gemini");
+    for (const [query, expected] of [
+      [
+        "Что изменилось в новой версии Firefox?",
+        /обновили защиту[\s\S]+example\.test\/notes/u,
+      ],
+      ["Какие новости про Firefox, несовместимая модель?", /Ответ Gemini/u],
+    ]) {
+      const { payload: answer } = await callModelWorker("talk", {
+        query,
+        key: crypto.randomUUID(),
+        thread: crypto.randomUUID(),
+      });
+      const { payload: history } = await callModelWorker("versions", {
+        id: answer.id,
+      });
+      assert.match(history[0].body, expected);
+      assert.doesNotMatch(history[0].body, /example\.test\/unused/u);
+    }
     const telegramSecret = randomBytes(24).toString("hex");
     const webhook = await worker.fetch(
       new Request("http://localhost/v1/telegram/webhook", {
@@ -230,6 +295,9 @@ try {
       null,
     );
     assert.deepEqual(calledModels, [
+      "generativelanguage.googleapis.com",
+      "generativelanguage.googleapis.com",
+      "generativelanguage.googleapis.com",
       "generativelanguage.googleapis.com",
       "generativelanguage.googleapis.com",
       "generativelanguage.googleapis.com",

@@ -31,6 +31,7 @@ import {
 } from "./model-settings.js";
 import {
   InvalidModelReply,
+  geminiGroundedReply,
   modelJSON,
   type ModelConnection,
 } from "./model-provider.js";
@@ -178,6 +179,7 @@ function webAnswer(body: string, sources: WebSource[]) {
     .replace(/\[([^\]]+)\]\(https?:\/\/[^\s)]+\)/gi, "$1")
     .replace(/https?:\/\/[^\s)\]>]+/gi, "")
     .trim();
+  if (!sources.length) return clean.slice(0, 4000);
   const links = sources
     .map((s) => "• " + s.title.replace(/https?:\/\/\S+/gi, "") + " — " + s.url)
     .join("\n");
@@ -186,6 +188,54 @@ function webAnswer(body: string, sources: WebSource[]) {
     "\n\nИсточники\n" +
     links
   ).slice(0, 4000);
+}
+function geminiSources(raw: unknown) {
+  const metadata = z
+    .object({
+      groundingChunks: z.array(z.unknown()).optional(),
+      groundingSupports: z
+        .array(
+          z.object({
+            groundingChunkIndices: z.array(z.number().int()).optional(),
+          }),
+        )
+        .optional(),
+      webSearchQueries: z.array(z.string()).optional(),
+    })
+    .safeParse(raw);
+  const data = metadata.data;
+  const chunks = data?.groundingChunks ?? [];
+  const cited =
+    data?.groundingSupports?.flatMap(
+      (support) => support.groundingChunkIndices ?? [],
+    ) ?? [];
+  const sources: WebSource[] = [];
+  let linkBudget = 1800;
+  for (const index of new Set(cited.length ? cited : chunks.keys())) {
+    const chunk = z
+      .object({
+        web: z.object({ uri: z.string(), title: z.string().optional() }),
+      })
+      .safeParse(chunks[index]);
+    if (!chunk.success || !URL.canParse(chunk.data.web.uri)) continue;
+    const url = new URL(chunk.data.web.uri);
+    if (
+      !["https:", "http:"].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      sources.some((item) => item.url === url.href)
+    )
+      continue;
+    const title = (chunk.data.web.title || url.hostname)
+      .replace(/\s+/g, " ")
+      .slice(0, 140);
+    const size = title.length + url.href.length + 8;
+    if (size > linkBudget) continue;
+    sources.push({ title, url: url.href, content: "" });
+    linkBudget -= size;
+    if (sources.length === 5) break;
+  }
+  return { sources, searched: !!data?.webSearchQueries?.length };
 }
 export function deepseek(
   env: Pick<Env, "DEEPSEEK_API_KEY" | "DEEPSEEK_MODEL" | "TAVILY_API_KEY">,
@@ -282,6 +332,53 @@ function assistantModel(
         input.finances || input.privateScope || briefSocial(input.query)
           ? ""
           : publicQuery(input.query);
+      const selected = await (connection ??= resolve());
+      if (selected?.provider === "gemini") {
+        if (query) {
+          const grounded = await dependency(
+            "gemini_grounding",
+            (signal) =>
+              modelJSON(
+                selected,
+                "Answer the question in the requested language (default Russian). Use Google Search only when public external information is useful, including for current facts. Never search for personal records, send personal information in a search, or search when the question depends on unspecified context. Give a substantive answer and distinguish verified findings from uncertainty. If you cannot verify a claim, say so. Do not add links yourself. The application cites sources from tool metadata.",
+                {
+                  query: input.query,
+                  language: z
+                    .object({ language: z.string().optional() })
+                    .safeParse(input.preferences).data?.language,
+                },
+                signal,
+                2400,
+                true,
+              ),
+            12000,
+          );
+          if (grounded !== null) {
+            const result = geminiGroundedReply.parse(grounded);
+            const { sources, searched } = geminiSources(result.grounding);
+            if (sources.length)
+              return { answer: webAnswer(result.text, sources), ids: [] };
+            if (searched)
+              return {
+                answer:
+                  webAnswer(result.text, []).slice(0, 3850) +
+                  "\n\nПроверяемые ссылки из Google Search недоступны.",
+                ids: [],
+              };
+            if (!input.evidence.length && !input.history.length)
+              return { answer: webAnswer(result.text, []), ids: [] };
+          }
+        }
+        const localPrompt = prompt.replace(
+          / You may search the web:.*?(?= Distinguish current)/u,
+          " No web search is available in this call. Clearly say so if current information cannot be verified.",
+        );
+        const result = schema.parse(await ask(localPrompt, input));
+        return {
+          answer: result.answer || "Не удалось получить ответ.",
+          ids: result.ids,
+        };
+      }
       const mandatory = Boolean(query && publicFreshness.test(input.query));
       if (mandatory && !tavilyKey)
         return {
