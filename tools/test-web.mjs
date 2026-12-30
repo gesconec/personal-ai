@@ -1,6 +1,6 @@
 import { chromium } from "playwright-core";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { pbkdf2Sync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { Local } from "../dist/local.js";
@@ -9,7 +9,20 @@ import { handle } from "../dist/worker.js";
 
 const m = new Memory(new Local());
 const secret = randomBytes(32).toString("hex");
-const modelEnv = { MODEL_SETTINGS_SECRET: randomBytes(32).toString("hex") };
+const browserPassword = randomBytes(16).toString("hex");
+const passwordSalt = randomBytes(16);
+const passwordHash = pbkdf2Sync(
+  browserPassword,
+  passwordSalt,
+  100000,
+  32,
+  "sha256",
+);
+const webEnv = {
+  MODEL_SETTINGS_SECRET: randomBytes(32).toString("hex"),
+  LIFE_PASSWORD_VERIFIER:
+    "v1:" + passwordSalt.toString("hex") + ":" + passwordHash.toString("hex"),
+};
 const originalFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   if (String(url).startsWith("https://generativelanguage.googleapis.com/")) {
@@ -58,7 +71,7 @@ const server = createServer(async (req, res) => {
       }),
       secret,
       m,
-      modelEnv,
+      webEnv,
     );
     res.writeHead(result.status, Object.fromEntries(result.headers));
     res.end(await result.text());
@@ -151,17 +164,10 @@ try {
   await visible("#login");
   assert.deepEqual(await page.evaluate(() => caches.keys()), []);
   await snapshot("login");
-  const code = await (
-    await handle(
-      new Request(base + "/v1/access/code", {
-        method: "POST",
-        headers: { authorization: "Bearer " + secret },
-      }),
-      secret,
-      m,
-    )
-  ).json();
-  await one("[name=code]").fill(code.code);
+  await one("#login [name=password]").fill("wrong test password");
+  await click("#login button");
+  await visible('#login .err:has-text("Неверный пароль")');
+  await one("#login [name=password]").fill(browserPassword);
   await click("#login button");
   await visible(".hero");
   await act("new:reminder");
@@ -593,9 +599,27 @@ try {
   await visible("#login");
   await page.reload();
   await visible("#login");
+  const backupCode = await (
+    await handle(
+      new Request(base + "/v1/access/code", {
+        method: "POST",
+        headers: { authorization: "Bearer " + secret },
+      }),
+      secret,
+      m,
+    )
+  ).json();
+  await click('.entry summary:has-text("Войти по одноразовому коду")');
+  await one("#code-login [name=code]").fill(backupCode.code);
+  await click("#code-login button");
+  await visible("main");
+  await act("menu");
+  await act("page:settings");
+  await act("logout");
+  await visible("#login");
   assert.deepEqual(errors, []);
   console.log(
-    "Edge web flow passed: card photos, folders, categories, note checklists, tasks, calendar, charts, accounts, transfers, payments, service reminders, login, search, privacy, settings, chat, history, logout, desktop and mobile",
+    "Edge web flow passed: password and backup-code login, card photos, folders, categories, note checklists, tasks, calendar, charts, accounts, transfers, payments, service reminders, search, privacy, settings, chat, history, logout, desktop and mobile",
   );
 } finally {
   globalThis.fetch = originalFetch;

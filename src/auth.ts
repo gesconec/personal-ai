@@ -1,6 +1,7 @@
 import { Memory, Failure } from "./memory.js";
 import { z } from "zod";
 const cookie = "__Host-life";
+const sessionTtl = 7 * 86400;
 function random(size: number) {
   return Array.from(crypto.getRandomValues(new Uint8Array(size)), (n) =>
     n.toString(16).padStart(2, "0"),
@@ -34,6 +35,19 @@ function reply(value: unknown, token = "", ttl = 0) {
     },
   });
 }
+async function startSession(m: Memory) {
+  const token = random(32);
+  const now = m.now();
+  await m.store.batch([
+    ["DELETE FROM web_auth WHERE expires<=?", now],
+    [
+      "INSERT INTO web_auth VALUES('local',?,'session',?)",
+      await hash(token),
+      now + sessionTtl * 1000,
+    ],
+  ]);
+  return reply({ ok: true }, token, sessionTtl);
+}
 export async function issueCode(m: Memory) {
   const code = random(10);
   await m.store.batch([
@@ -57,17 +71,72 @@ export async function login(m: Memory, req: Request, input: unknown) {
         .regex(/^[a-f0-9]{20}$/),
     })
     .parse(input);
-  const session = random(32),
-    ttl = 7 * 86400;
+  const session = random(32);
   const [row] = await m.rows(
     "UPDATE web_auth SET digest=?,kind='session',expires=? WHERE digest=? AND kind='code' AND expires>? RETURNING owner_id",
     await hash(session),
-    m.now() + ttl * 1000,
+    m.now() + sessionTtl * 1000,
     await hash(code),
     m.now(),
   );
   if (!row) throw new Failure(401);
-  return reply({ ok: true }, session, ttl);
+  return reply({ ok: true }, session, sessionTtl);
+}
+
+export async function passwordLogin(
+  m: Memory,
+  req: Request,
+  input: unknown,
+  verifier?: string,
+) {
+  checkOrigin(req);
+  const { password } = z
+    .strictObject({
+      password: z.string().min(1).max(128),
+    })
+    .parse(input);
+  const stored = /^v1:([a-f0-9]{32}):([a-f0-9]{64})$/u.exec(verifier ?? "");
+  if (!stored) throw new Failure(503);
+  const now = m.now();
+  const [slot] = await m.rows(
+    "INSERT INTO password_login_window VALUES(1,?,1) " +
+      "ON CONFLICT(id) DO UPDATE SET " +
+      "started=CASE WHEN started<=? THEN excluded.started ELSE started END," +
+      "attempts=CASE WHEN started<=? THEN 1 ELSE attempts+1 END " +
+      "WHERE started<=? OR attempts<8 RETURNING id",
+    now,
+    now - 60000,
+    now - 60000,
+    now - 60000,
+  );
+  if (!slot) throw new Failure(429);
+  const bytes = (hex: string) =>
+    Uint8Array.from(hex.match(/../g)!, (pair) => parseInt(pair, 16));
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const computed = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      {
+        name: "PBKDF2",
+        hash: "SHA-256",
+        iterations: 100000,
+        salt: bytes(stored[1]),
+      },
+      key,
+      256,
+    ),
+  );
+  const expected = bytes(stored[2]);
+  let difference = 0;
+  for (let i = 0; i < expected.length; i++)
+    difference |= computed[i] ^ expected[i];
+  if (difference) throw new Failure(401);
+  return startSession(m);
 }
 export async function session(m: Memory, req: Request, logout: boolean) {
   const token = req.headers
@@ -147,15 +216,5 @@ export async function telegramLogin(
     throw new Failure(401);
   }
   if (String(user.id) !== ownerId) throw new Failure(401);
-  const session = random(32),
-    ttl = 7 * 86400;
-  await m.store.batch([
-    ["DELETE FROM web_auth WHERE expires<=?", m.now()],
-    [
-      "INSERT INTO web_auth VALUES('local',?,'session',?)",
-      await hash(session),
-      m.now() + ttl * 1000,
-    ],
-  ]);
-  return reply({ ok: true }, session, ttl);
+  return startSession(m);
 }

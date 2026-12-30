@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID as id } from "node:crypto";
+import { pbkdf2Sync, randomBytes, randomUUID as id } from "node:crypto";
 import { Local } from "./local.js";
 import { Memory, DailyLimit, Failure } from "./memory.js";
 import { handle, ReminderScheduler, deepseek, searchWeb } from "./worker.js";
@@ -1023,7 +1023,7 @@ test("Telegram /app returns a web_app button and confirmations use emojis", asyn
   );
 });
 
-function client(m: Memory) {
+function client(m: Memory, env?: Parameters<typeof handle>[3]) {
   const origin = "https://life.test",
     key = randomBytes(32).toString("hex");
   const request = (
@@ -1046,6 +1046,7 @@ function client(m: Memory) {
       }),
       key,
       m,
+      env,
     );
   const post = async (path: string, data: unknown = {}, cookie = "owner") => {
     const r = await request(path, data, cookie);
@@ -1501,6 +1502,56 @@ test("one-use login, expiry, origin, admin boundary and session revocation", asy
   );
   assert.equal((await request("access/code", {}, cookie)).status, 401);
   assert.equal((await request("messages", {}, cookie)).status, 403);
+  await post("access/logout", {}, cookie);
+  assert.equal((await request("life/list", {}, cookie)).status, 401);
+});
+test("password login is same-origin, rate limited across requests and issues a revocable owner session", async () => {
+  let now = Date.now();
+  const salt = randomBytes(16);
+  const password = randomBytes(16).toString("hex");
+  const digest = pbkdf2Sync(password, salt, 100000, 32, "sha256").toString(
+    "hex",
+  );
+  const m = new Memory(new Local(), {}, () => now);
+  const credentials = {
+    LIFE_PASSWORD_VERIFIER: "v1:" + salt.toString("hex") + ":" + digest,
+  };
+  const { request, post } = client(m, credentials);
+  assert.equal(
+    (await client(m).request("access/password", { password })).status,
+    503,
+  );
+  assert.equal(
+    (await request("access/password", { password }, "", "https://other.test"))
+      .status,
+    403,
+  );
+  const bad = await request("access/password", {
+    password: "synthetic wrong password",
+  });
+  assert.equal(bad.status, 401);
+  assert.equal(bad.headers.get("set-cookie"), null);
+  const accepted = await request("access/password", { password });
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.headers.get("cache-control"), "no-store");
+  const header = accepted.headers.get("set-cookie")!;
+  assert.match(
+    header,
+    /^__Host-life=[a-f0-9]{64}; HttpOnly; Secure; SameSite=Strict/,
+  );
+  const cookie = header.split(";")[0];
+  await post("life/list", {}, cookie);
+  assert.equal((await request("access/code", {}, cookie)).status, 401);
+  const burst = await Promise.all(
+    Array.from({ length: 8 }, () =>
+      request("access/password", { password: "synthetic wrong password" }),
+    ),
+  );
+  assert.equal(burst.filter((response) => response.status === 401).length, 6);
+  assert.equal(burst.filter((response) => response.status === 429).length, 2);
+  assert.equal((await request("access/password", { password })).status, 429);
+  now += 60000;
+  assert.equal((await request("access/password", { password })).status, 200);
   await post("access/logout", {}, cookie);
   assert.equal((await request("life/list", {}, cookie)).status, 401);
 });

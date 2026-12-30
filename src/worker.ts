@@ -16,7 +16,13 @@ import {
   reminderDraft,
 } from "./reminders.js";
 import { financeActionDraft } from "./ledger.js";
-import { issueCode, login, session, telegramLogin } from "./auth.js";
+import {
+  issueCode,
+  login,
+  passwordLogin,
+  session,
+  telegramLogin,
+} from "./auth.js";
 import { type Index, nearest, sync } from "./vectorize.js";
 import {
   activeModel,
@@ -42,7 +48,10 @@ import {
 interface Prepared {
   bind(...args: unknown[]): Prepared;
 }
-interface Env extends TelegramConfig, ModelEnvironment {
+interface WebEnvironment extends ModelEnvironment {
+  LIFE_PASSWORD_VERIFIER?: string;
+}
+interface Env extends TelegramConfig, WebEnvironment {
   TELEGRAM_BOT_TOKEN?: string;
   VECTORIZE?: Index;
   AI?: {
@@ -441,7 +450,7 @@ export async function handle(
   req: Request,
   key: string | undefined,
   memory: Memory,
-  modelEnv: ModelEnvironment = {},
+  webEnv: WebEnvironment = {},
 ) {
   const path = new URL(req.url).pathname;
   const reply = (data: unknown, status = 200) =>
@@ -456,6 +465,13 @@ export async function handle(
     if (path === "/health" && req.method === "GET") return reply({ ok: true });
     if (path === "/v1/access/login" && req.method === "POST")
       return await login(memory, req, await read(req));
+    if (path === "/v1/access/password" && req.method === "POST")
+      return await passwordLogin(
+        memory,
+        req,
+        await read(req, 2048),
+        webEnv.LIFE_PASSWORD_VERIFIER,
+      );
     const admin = await authorize(req.headers.get("authorization") ?? "", key);
     if (path === "/v1/access/code" && req.method === "POST") {
       if (!admin) throw new Failure(401);
@@ -489,7 +505,7 @@ export async function handle(
       path === "/v1/life/save" ? 1465536 : 65536,
     );
     if (path === "/v1/life/model")
-      return reply(await manageModel(memory, modelEnv, data));
+      return reply(await manageModel(memory, webEnv, data));
     if (path.startsWith("/v1/life/")) {
       memory.web = true;
       return reply(

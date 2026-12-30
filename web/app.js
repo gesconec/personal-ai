@@ -180,13 +180,15 @@ async function api(path, body = {}) {
     },
   );
   if (response.status === 401) {
+    if (path === "access/password") throw Error("Неверный пароль.");
+    if (path === "access/login") throw Error("Код недействителен или устарел.");
     login();
-    throw Error(
-      path === "access/login"
-        ? "Код недействителен или устарел."
-        : "Войдите снова.",
-    );
+    throw Error("Войдите снова.");
   }
+  if (path === "access/password" && response.status === 429)
+    throw Error("Слишком много попыток. Попробуйте через минуту.");
+  if (path === "access/password" && response.status === 503)
+    throw Error("Вход по паролю сейчас недоступен. Можно войти по коду.");
   if (!response.ok)
     throw Object.assign(
       Error(
@@ -224,9 +226,9 @@ function login() {
   root.innerHTML =
     '<div class="login"><div class="loginbox"><div class="land"><div><h1>Life OS</h1><p>Мысли, планы и воспоминания в одном месте.</p></div></div><section class="entry">' +
     brand +
-    '<div><h2>Вход в Life OS</h2><p>Введите одноразовый код с вашего компьютера. Он действует 5 минут.</p></div><form id="login"><label>Код входа<input name="code" inputmode="text" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="24" required placeholder="Введите код"></label><div class="err" role="alert"></div><button class="primary">Войти ' +
+    '<h2>Вход в Life OS</h2><form id="login"><label>Пароль<input type="password" name="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" maxlength="128" required></label><div class="err" role="alert"></div><button class="primary">Войти ' +
     icons("arrow-right") +
-    "</button></form><details><summary>Где получить код?</summary><p>На основном компьютере откройте файл <b>tools\\open-life.cmd</b> в папке personal-ai-codex. Введите показанный код на устройстве, с которого хотите войти.</p></details></section></div></div>";
+    '</button></form><details><summary>Войти по одноразовому коду</summary><p>На основном компьютере откройте <b>tools\\open-life.cmd</b> в папке personal-ai-codex. Код действует 5 минут.</p><form id="code-login"><label>Код входа<input name="code" inputmode="text" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="24" required></label><div class="err" role="alert"></div><button class="primary">Войти по коду</button></form></details></section></div></div>';
   $(".entry").insertAdjacentHTML("beforeend", installButton());
 }
 async function load(more = false, section = page) {
@@ -2259,6 +2261,11 @@ async function submit(form) {
       Object.fromEntries(Object.entries(data).filter(([, v]) => v)),
     );
   if (form.id === "login") {
+    form.elements.password.value = "";
+    await api("access/password", { password: data.password });
+    return boot();
+  }
+  if (form.id === "code-login") {
     await api("access/login", { code: data.code.trim() });
     return boot();
   }
@@ -2454,7 +2461,9 @@ document.addEventListener("submit", async (event) => {
   try {
     await submit(form);
   } catch (e) {
-    error(e);
+    if (form.id === "login" || form.id === "code-login")
+      form.querySelector(".err").textContent = e.message;
+    else error(e);
   } finally {
     pending = false;
     button.disabled = false;

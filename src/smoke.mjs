@@ -1,7 +1,7 @@
 import { getPlatformProxy } from "wrangler";
 import worker from "../.wrangler/check/worker.js";
 import { readFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { pbkdf2Sync, randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 const key = randomBytes(32).toString("hex");
 const mf = await getPlatformProxy({
@@ -29,6 +29,9 @@ try {
   );
   await db.exec(readFileSync("migrations/0007.sql", "utf8"));
   await db.exec(
+    readFileSync("migrations/0009.sql", "utf8").replaceAll("\n", " "),
+  );
+  await db.exec(
     readFileSync("migrations/0008.sql", "utf8")
       .replaceAll("\n", " ")
       .replaceAll(";", ";\n"),
@@ -45,6 +48,30 @@ try {
     assert.equal(r.status, 200);
     return r.json();
   };
+  const smokePassword = randomBytes(16).toString("hex");
+  const smokeSalt = randomBytes(16);
+  const smokeHash = pbkdf2Sync(smokePassword, smokeSalt, 100000, 32, "sha256");
+  const loginEnv = {
+    ...env,
+    LIFE_PASSWORD_VERIFIER:
+      "v1:" + smokeSalt.toString("hex") + ":" + smokeHash.toString("hex"),
+  };
+  const signIn = (password) =>
+    worker.fetch(
+      new Request("http://localhost/v1/access/password", {
+        method: "POST",
+        headers: {
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ password }),
+      }),
+      loginEnv,
+    );
+  assert.equal((await signIn("incorrect synthetic password")).status, 401);
+  const signedIn = await signIn(smokePassword);
+  assert.equal(signedIn.status, 200);
+  assert.match(signedIn.headers.get("set-cookie"), /^__Host-life=/u);
   const configured = {
     ...env,
     DEEPSEEK_MODEL: "deepseek-flash",
