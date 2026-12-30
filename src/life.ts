@@ -1,9 +1,20 @@
 import { z } from "zod";
+import {
+  actionKey,
+  diagnostic,
+  errorCode,
+  within,
+  publicFreshness,
+  personalWebText,
+  briefSocial,
+} from "./assistant-runtime.js";
+import { memoryProfile, namedProject, projectLabel } from "./memory-profile.js";
 import { photoDigest } from "./card.js";
 import {
   interpretReminders,
   isReminderKind,
   reminderRequest,
+  reminderPart,
   remindersForHome,
   reminderTimestamp,
   zoneSchema,
@@ -75,6 +86,7 @@ const item = z.strictObject({
   kind: kinds,
   folder: z.string().max(80).optional(),
   category: z.string().trim().min(1).max(80).optional(),
+  memoryProject: z.string().trim().min(1).max(80).optional(),
   priority: z.enum(["high", "normal", "low"]).optional(),
   image: z.string().max(1400000).nullable().optional(),
   date: z.iso.date().optional(),
@@ -103,7 +115,7 @@ const item = z.strictObject({
   progress: z.number().int().min(0).max(100).optional(),
 });
 const project =
-  "owner_id='local' AND external_id NOT LIKE 'smoke-e5-%' AND coalesce(json_extract(meta,'$.kind'),'') NOT IN ('book','choice')";
+  "owner_id='local' AND external_id NOT LIKE 'smoke-e5-%' AND coalesce(json_extract(meta,'$.kind'),'') NOT IN ('book','choice','action-plan')";
 const fields = "id,body,created,private,revision,active,meta";
 const format = (r: Row) => ({
   ...r,
@@ -117,6 +129,46 @@ const currentSettings = async (m: Memory) =>
   )[0];
 const parseSettings = (r?: Row) =>
   r ? settings.parse(JSON.parse(String(r.body))) : null;
+
+async function financialPermission(m: Memory) {
+  const [row] = await m.rows(
+    "SELECT json_extract(body,'$.assistantAccess') AS allowed FROM messages WHERE active=1 AND owner_id='local' AND json_extract(meta,'$.kind')='book' LIMIT 1",
+  );
+  return row?.allowed === 1;
+}
+
+async function savedPlan<T>(
+  m: Memory,
+  key: string,
+  parent: string,
+  build: () => Promise<T>,
+): Promise<T> {
+  const external = "chat." + key + ".plan";
+  const read = async () =>
+    (
+      await m.rows(
+        "SELECT body FROM messages WHERE external_id=? AND active=1",
+        external,
+      )
+    )[0];
+  const prior = await read();
+  if (prior) return JSON.parse(String(prior.body)) as T;
+  const value = await build();
+  try {
+    await m.save(
+      { key: external, body: JSON.stringify(value), private: true },
+      null,
+      JSON.stringify({ kind: "action-plan", parent }),
+    );
+    return value;
+  } catch (error) {
+    if (error instanceof Failure && error.code === 409) {
+      const winner = await read();
+      if (winner) return JSON.parse(String(winner.body)) as T;
+    }
+    throw error;
+  }
+}
 export interface Dialogue {
   (input: {
     query: string;
@@ -124,8 +176,9 @@ export interface Dialogue {
     history: Row[];
     evidence: Row[];
     personal: boolean;
+    privateScope?: boolean;
     finances?: NonNullable<Awaited<ReturnType<typeof financialContext>>>;
-  }): Promise<{ answer: string; ids: string[] }>;
+  }): Promise<{ answer: string; ids: string[]; retryable?: boolean }>;
 }
 async function recordReminderDrafts(
   m: Memory,
@@ -136,7 +189,7 @@ async function recordReminderDrafts(
   const lines: string[] = [];
   for (let i = 0; i < drafts.length; i++) {
     const draft = drafts[i];
-    const itemKey = i === 0 ? key : crypto.randomUUID();
+    const itemKey = i === 0 ? key : await actionKey(key, "reminder", i);
     if (!draft.date) {
       lines.push(
         `⚠️ «${draft.title}»: укажите дату и время, например «завтра в 18:00».`,
@@ -218,14 +271,29 @@ async function recordFinanceDrafts(
     currency: string;
   }[] = [];
   for (const draft of drafts) {
-    const account = draft.account
-      ? balances.find((b) => norm(b.name) === norm(draft.account!))
-      : undefined;
-    if (draft.account && !account)
+    const options = draft.account
+      ? balances.filter((b) => norm(b.name) === norm(draft.account!))
+      : [];
+    const account = draft.currency
+      ? options.find((b) => b.currency === draft.currency)
+      : options[0];
+    if (!draft.currency && options.length > 1)
+      return localized(
+        "Укажите валюту счёта.",
+        "Specify the account currency.",
+        "მიუთითეთ ანგარიშის ვალუტა.",
+      );
+    if (draft.account && !options.length)
       return localized(
         `⚠️ Счёт «${draft.account}» не найден. Доступны: ${balances.map((b) => b.name).join(", ") || "нет счетов"}.`,
         `⚠️ Account “${draft.account}” not found. Available: ${balances.map((b) => b.name).join(", ") || "none"}.`,
         `⚠️ ანგარიში „${draft.account}“ ვერ მოიძებნა.`,
+      );
+    if (draft.account && !account)
+      return localized(
+        "У этого счёта нет указанной валюты.",
+        "The account is unavailable in that currency.",
+        "ანგარიშს ეს ვალუტა არ აქვს.",
       );
     const currency = account?.currency ?? draft.currency;
     if (!currency)
@@ -239,6 +307,12 @@ async function recordFinanceDrafts(
         `⚠️ Счёт ${account.name} ведётся в ${account.currency}, а не в ${draft.currency}.`,
         `⚠️ Account ${account.name} is kept in ${account.currency}, not ${draft.currency}.`,
         `⚠️ ანგარიში ${account.name} იწარმოება ${account.currency}-ში.`,
+      );
+    if (Math.round(draft.amount * 100) < 1)
+      return localized(
+        "Сумма операции должна быть не меньше 0,01.",
+        "Amounts must be at least 0.01.",
+        "თანხა უნდა იყოს მინიმუმ 0.01.",
       );
     resolved.push({ draft, account, currency });
   }
@@ -258,17 +332,36 @@ async function recordFinanceDrafts(
           ? "Другое"
           : undefined;
     const date = draft.date ?? today;
-    await life(m, "save", {
-      key: i === 0 ? key : crypto.randomUUID(),
-      kind: "finance",
-      body: draft.note,
-      minor,
-      currency,
-      wallet: account?.name,
-      folder: category,
-      date,
-      private: true,
-    });
+    const itemKey = i === 0 ? key : await actionKey(key, "finance", i);
+    const [existing] = await m.rows(
+      "SELECT id FROM messages WHERE external_id=? UNION ALL SELECT id FROM tombstones WHERE external_id=? LIMIT 1",
+      "item." + itemKey,
+      "item." + itemKey,
+    );
+    if (!existing && !(await financialPermission(m)))
+      return localized(
+        "Доступ к финансам выключен. Оставшиеся операции не записаны.",
+        "Finance access is disabled. Remaining operations were not recorded.",
+        "ფინანსებზე წვდომა გამორთულია.",
+      );
+    if (!existing)
+      await life(
+        m,
+        "save",
+        {
+          key: itemKey,
+          kind: "finance",
+          body: draft.note,
+          minor,
+          currency,
+          wallet: account?.name,
+          folder: category,
+          date,
+          private: true,
+        },
+        undefined,
+        { financeAccess: true },
+      );
     const amountText =
       (minor > 0 ? "+" : "−") +
       (Math.abs(minor) / 100).toFixed(2) +
@@ -314,28 +407,41 @@ async function recordFinanceDrafts(
 }
 
 async function talk(m: Memory, input: unknown, respond?: Dialogue) {
-  const { thread, key, query, zone } = z
+  const { thread, key, query, zone, retry } = z
     .strictObject({
       thread: uuid,
       key: uuid,
       query: z.string().trim().min(1).max(1000),
       zone: zoneSchema.optional(),
+      retry: z.boolean().optional(),
     })
     .parse(input);
   if (secret(query)) throw new Failure(422);
   const ext = "chat." + key;
   const [prior] = await m.rows(
-    "SELECT id,body,meta FROM messages WHERE external_id=?",
+    "SELECT id,body,meta,created,active FROM messages WHERE external_id=?",
     ext,
   );
   if (prior && (prior.body !== query || format(prior).meta.thread !== thread))
     throw new Failure(409);
-  const [done] = await m.rows(
-    "SELECT id FROM messages WHERE external_id=?",
-    ext + ".reply",
-  );
-  if (done) return done;
-  const savedPrefs = parseSettings(await currentSettings(m));
+  const [done] = prior
+    ? await m.rows(
+        "SELECT id,meta FROM messages WHERE active=1 AND json_extract(meta,'$.parent')=? AND json_extract(meta,'$.kind')='assistant' LIMIT 1",
+        prior.id,
+      )
+    : [];
+  if (done && (!retry || !format(done).meta.retryable)) return { id: done.id };
+  if (retry && (!done || !prior?.active)) throw new Failure(409);
+  const [setting, financeAllowed, conversation] = await Promise.all([
+    currentSettings(m),
+    financialPermission(m),
+    m.rows(
+      "SELECT substr(m.body,1,750) AS body,json_extract(m.meta,'$.kind') AS kind,json_extract(m.meta,'$.financialContext') AS finance,json_extract(m.meta,'$.memoryProject') AS project,p.body AS prompt FROM messages m LEFT JOIN messages p ON p.id=json_extract(m.meta,'$.parent') WHERE m.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind') IN ('user','assistant') AND m.external_id<>? ORDER BY m.rowid DESC LIMIT 8",
+      thread,
+      ext,
+    ),
+  ]);
+  const savedPrefs = parseSettings(setting);
   const prefs = savedPrefs ?? {
     name: "Лира",
     style: "Отвечай кратко и дружелюбно.",
@@ -346,105 +452,169 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   const createReminder = reminderRequest(query);
   const financeQuestion = asksFinance(query);
   const financeAction = financeActionRequest(query);
-  const history = await m.rows(
-    "SELECT substr(body,1,1000) AS body,json_extract(meta,'$.kind') AS kind FROM messages WHERE active=1 AND json_extract(meta,'$.thread')=? AND json_extract(meta,'$.kind') IN ('user','assistant') AND external_id<>? ORDER BY rowid DESC LIMIT 8",
-    thread,
-    ext,
+  const explicitProject = namedProject(query);
+  const memoryProject =
+    explicitProject ??
+    conversation.find((row) => row.project)?.project ??
+    undefined;
+  const profile = memoryProfile(
+    query,
+    typeof memoryProject === "string" ? memoryProject : undefined,
   );
+  const isFinancial = (row: Row) =>
+    !!row.finance ||
+    [row.body, row.prompt].some(
+      (value) =>
+        asksFinance(String(value ?? "")) ||
+        financeActionRequest(String(value ?? "")) ||
+        /💰|💸|💵|\b(?:GEL|USD|EUR|RUB)\b/u.test(String(value ?? "")),
+    );
+  const history = conversation
+    .filter(
+      (row) =>
+        (financeAllowed || !isFinancial(row)) &&
+        (!memoryProject || !row.project || row.project === memoryProject),
+    )
+    .map(({ body, kind }) => ({ body, kind }));
+  const historyHasFinancialContext =
+    financeAllowed && conversation.some(isFinancial);
+  const requestTime = prior?.created
+    ? Date.parse(String(prior.created))
+    : m.now();
   const question =
     /[?？]|^(?:სად|ვინ|როდის|რა|რომელი|რატომ|რამდენი|როგორ|მითხარი|შემახსენე|где|кто|когда|как|сколько|почему|расскажи|напомни|which|what|how|where|who|when|why)(?!\p{L})|^како[йеяюи]/iu.test(
       query,
     );
-  const user = await m.save(
-    {
-      key: ext,
-      body: query,
-      private: question || financeQuestion || createReminder || financeAction,
-    },
-    null,
-    JSON.stringify({ thread, kind: "user" }),
-  );
+  const user = prior?.active
+    ? { id: prior.id }
+    : await m.save(
+        {
+          key: ext,
+          body: query,
+          private:
+            question ||
+            financeQuestion ||
+            createReminder ||
+            financeAction ||
+            historyHasFinancialContext ||
+            !profile,
+        },
+        null,
+        JSON.stringify({
+          thread,
+          kind: "user",
+          ...(memoryProject ? { memoryProject } : {}),
+          ...(profile ? { memoryClass: profile } : {}),
+        }),
+      );
   // Only genuinely mixed messages (finance AND reminders together) need the
   // unified planner. Pure reminders use the dedicated branch below, which
   // resolves short relative delays ("через 15 секунд") locally with second
   // precision — a model round trip would eat the interval and only sees whole
   // minutes.
-  if (createReminder && financeAction && m.ai.planActions) {
+  if (createReminder && financeAction && financeAllowed && m.ai.planActions) {
     const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
-    try {
-      const { book, balances } = await garage(m);
-      const plan = await m.ai.planActions({
-        query,
-        now: new Intl.DateTimeFormat("sv-SE", {
-          timeZone,
-          year: "numeric",
-          month: "2-digit",
-          day: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-          hourCycle: "h23",
-        }).format(m.now()),
-        zone: timeZone,
-        accounts: balances.map(({ name, currency }) => ({ name, currency })),
-        categories: { in: book.in, out: book.out },
-        history: history.map((h) => ({
-          kind: String(h.kind),
-          body: String(h.body),
-        })),
-      });
-      if (plan && (plan.finance.length || plan.reminders.length)) {
-        const parts: string[] = [];
-        if (plan.reminders.length)
-          parts.push(
-            await recordReminderDrafts(m, plan.reminders, key, timeZone),
-          );
-        if (plan.finance.length)
-          parts.push(
-            book.assistantAccess
-              ? await recordFinanceDrafts(
-                  m,
-                  plan.finance,
-                  plan.reminders.length ? crypto.randomUUID() : key,
-                  book,
-                  balances,
-                  timeZone,
-                  localized,
-                )
-              : localized(
-                  "Чтобы я мог записывать операции, включите «Доступ ассистента» в разделе «Финансы» → «Настройки».",
-                  "To let me record entries, enable assistant access under Finances → Settings.",
-                  "ჩანაწერების დასამატებლად ჩართეთ ასისტენტის წვდომა ფინანსების პარამეტრებში.",
-                ),
-          );
-        return m.save(
-          {
-            key: ext + ".reply",
-            body: parts.filter(Boolean).join("\n\n"),
-            private: true,
-          },
-          null,
-          JSON.stringify({
-            thread,
-            kind: "assistant",
-            parent: user.id,
-            refs: [],
-          }),
+    const { book, balances } = await garage(m);
+    const plan = await savedPlan(
+      m,
+      key + ".mixed",
+      String(user.id),
+      async () => {
+        try {
+          return await m.ai.planActions?.({
+            query,
+            now: new Intl.DateTimeFormat("sv-SE", {
+              timeZone,
+              year: "numeric",
+              month: "2-digit",
+              day: "2-digit",
+              hour: "2-digit",
+              minute: "2-digit",
+              hourCycle: "h23",
+            }).format(requestTime),
+            zone: timeZone,
+            accounts: balances.map(({ name, currency }) => ({
+              name,
+              currency,
+            })),
+            categories: { in: book.in, out: book.out },
+            history: history.map((h) => ({
+              kind: String(h.kind),
+              body: String(h.body),
+            })),
+          });
+        } catch {
+          return null;
+        }
+      },
+    );
+    if (plan && (plan.finance.length || plan.reminders.length)) {
+      const parts: string[] = [];
+      if (plan.reminders.length)
+        parts.push(
+          await recordReminderDrafts(m, plan.reminders, key, timeZone),
         );
-      }
-    } catch {
-      // Fall back to the separate finance/reminder branches below.
+      if (plan.finance.length)
+        parts.push(
+          book.assistantAccess && (await financialPermission(m))
+            ? await recordFinanceDrafts(
+                m,
+                plan.finance,
+                plan.reminders.length
+                  ? await actionKey(key, "mixed-finance", 0)
+                  : key,
+                book,
+                balances,
+                timeZone,
+                localized,
+              )
+            : localized(
+                "Чтобы я мог записывать операции, включите «Доступ ассистента» в разделе «Финансы» → «Настройки».",
+                "To let me record entries, enable assistant access under Finances → Settings.",
+                "ჩანაწერების დასამატებლად ჩართეთ ასისტენტის წვდომა ფინანსების პარამეტრებში.",
+              ),
+        );
+      return m.save(
+        {
+          key: ext + ".reply",
+          body: parts.filter(Boolean).join("\n\n"),
+          private: true,
+        },
+        null,
+        JSON.stringify({
+          thread,
+          kind: "assistant",
+          parent: user.id,
+          financialContext: financeAllowed,
+          refs: [],
+        }),
+      );
     }
   }
   if (createReminder) {
     const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
-    const drafts = await interpretReminders(
-      query,
-      m.now(),
-      timeZone,
-      m.ai.planReminder,
-      history.map((h) => ({ kind: String(h.kind), body: String(h.body) })),
+    const drafts = await savedPlan(m, key + ".reminders", String(user.id), () =>
+      interpretReminders(
+        financeAction ? (reminderPart(query) ?? query) : query,
+        requestTime,
+        timeZone,
+        m.ai.planReminder,
+        history.map((h) => ({ kind: String(h.kind), body: String(h.body) })),
+      ),
     );
-    const message = await recordReminderDrafts(m, drafts, key, timeZone);
+    const message =
+      (await recordReminderDrafts(m, drafts, key, timeZone)) +
+      (financeAction
+        ? "\n\n" +
+          localized(
+            "Финансовую часть этого запроса не записал. " +
+              (financeAllowed
+                ? "Отправьте её отдельно."
+                : "Доступ к финансам выключен."),
+            "The finance part was not recorded. Send it separately or check your finance access.",
+            "ფინანსური ნაწილი არ ჩაიწერა. შეამოწმეთ ფინანსებზე წვდომა.",
+          )
+        : "");
     return m.save(
       { key: ext + ".reply", body: message, private: true },
       null,
@@ -480,6 +650,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           thread,
           kind: "assistant",
           parent: user.id,
+          financialContext: true,
           refs: [],
         }),
       );
@@ -492,14 +663,25 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           "ჩანაწერების დასამატებლად ჩართეთ ასისტენტის წვდომა ფინანსების პარამეტრებში.",
         ),
       );
-    const drafts = await interpretFinanceActions(
-      query,
-      m.now(),
-      timeZone,
-      balances,
-      { in: book.in, out: book.out },
-      m.ai.planFinance,
-      history.map((h) => ({ kind: String(h.kind), body: String(h.body) })),
+    const drafts = await savedPlan(
+      m,
+      key + ".finance",
+      String(user.id),
+      async () => {
+        const proposed = await interpretFinanceActions(
+          query,
+          requestTime,
+          timeZone,
+          balances,
+          { in: book.in, out: book.out },
+          m.ai.planFinance,
+          history.map((h) => ({ kind: String(h.kind), body: String(h.body) })),
+        );
+        const day = new Intl.DateTimeFormat("sv-SE", { timeZone }).format(
+          requestTime,
+        );
+        return proposed.map((d) => ({ ...d, date: d.date ?? day }));
+      },
     );
     if (!drafts.length)
       return say(
@@ -537,9 +719,33 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       null,
       JSON.stringify({ thread, kind: "assistant", parent: user.id, refs: [] }),
     );
-  const search = financeQuestion
-    ? { route: "none", sources: [] }
-    : await m.search({ query });
+  const lookupStarted = performance.now();
+  const lookup = {
+    query,
+    budget: 4800,
+    ...(typeof memoryProject === "string"
+      ? { filters: { project: memoryProject } }
+      : {}),
+  };
+  const directWeb =
+    !memoryProject && publicFreshness.test(query) && !personalWebText(query);
+  const search =
+    financeQuestion || directWeb || briefSocial(query)
+      ? { route: "none", sources: [] }
+      : await within(m.search(lookup), 2600).catch(async (error) => {
+          diagnostic("memory", { ok: false, status: errorCode(error) });
+          if (error instanceof Error && error.name === "TimeoutError")
+            return within(m.search({ ...lookup, mode: "lexical" }), 1000).catch(
+              () => ({ route: "error", sources: [] }),
+            );
+          return { route: "error", sources: [] };
+        });
+  diagnostic("memory", {
+    ok: search.route !== "error",
+    ms: Math.round(performance.now() - lookupStarted),
+    route: search.route,
+    sources: search.sources.length,
+  });
   const evidence = search.sources.filter((s) => s.id !== user.id);
   let answer = localized(
     "Сообщение сохранено. Ассистент временно недоступен.",
@@ -547,6 +753,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     "შეტყობინება შენახულია. ასისტენტი დროებით მიუწვდომელია.",
   );
   let offline = !respond;
+  let retryable = false;
   let refs: string[] = [];
   if (respond) {
     try {
@@ -559,35 +766,48 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         },
         history: history.reverse(),
         evidence,
-        personal: search.route !== "none",
+        personal: search.route !== "none" && search.route !== "error",
+        privateScope: !!memoryProject,
         ...(finances ? { finances } : {}),
       });
+      retryable = result.retryable === true;
       const selected = evidence.filter((s) =>
         result.ids.includes(String(s.id)),
       );
-      const active = await m.rows(
-        "SELECT id FROM messages WHERE active=1 AND private=0 AND coalesce(json_extract(meta,'$.kind'),'')<>'finance' AND id IN(SELECT value FROM json_each(?))",
-        JSON.stringify(selected.map((r) => r.id)),
-      );
+      const active = selected.length
+        ? await m.rows(
+            "SELECT id FROM messages WHERE active=1 AND private=0 AND coalesce(json_extract(meta,'$.kind'),'')<>'finance' AND id IN(SELECT value FROM json_each(?))",
+            JSON.stringify(selected.map((r) => r.id)),
+          )
+        : [];
       refs = active.map((r) => String(r.id));
       const unsupported =
         refs.length !== result.ids.length ||
         (question &&
-          /(?:\bmy\b|\bmine\b|(?:^|[^\p{L}])(?:мой|моя|моё|мое|мои|моего|моей|мою|моих|меня|мне|ჩემი|ჩემს)(?!\p{L}))/iu.test(
-            query,
-          ) &&
+          (explicitProject ||
+            /(?:\bmy\b|\bmine\b|(?:^|[^\p{L}])(?:мой|моя|моё|мое|мои|моего|моей|мою|моих|меня|мне|ჩემი|ჩემს)(?!\p{L}))/iu.test(
+              query,
+            )) &&
           search.route !== "none" &&
           !refs.length);
-      answer = unsupported
-        ? localized(
-            "В памяти пока нет подтверждения. Уточните вопрос или добавьте запись.",
-            "I couldn't verify this in your records. Please clarify or add an entry.",
-            "ჩანაწერებში დასტური ვერ ვიპოვე. დააზუსტეთ კითხვა ან დაამატეთ ჩანაწერი.",
-          )
-        : result.answer;
+      answer =
+        unsupported && search.route === "error"
+          ? localized(
+              "Не удалось проверить записи в памяти. Попробуйте ещё раз.",
+              "I couldn't check your records. Please try again.",
+              "ჩანაწერების გადამოწმება ვერ მოხერხდა. სცადეთ ხელახლა.",
+            )
+          : unsupported
+            ? localized(
+                "В памяти пока нет подтверждения. Уточните вопрос или добавьте запись.",
+                "I couldn't verify this in your records. Please clarify or add an entry.",
+                "ჩანაწერებში დასტური ვერ ვიპოვე. დააზუსტეთ კითხვა ან დაამატეთ ჩანაწერი.",
+              )
+            : result.answer;
       if (unsupported) refs = [];
     } catch (error) {
       offline = true;
+      diagnostic("response", { ok: false, status: errorCode(error) });
       if (error instanceof DailyLimit)
         answer = localized(
           "Сообщение сохранено. Достигнут суточный лимит DeepSeek на стенде. Он обновится в 00:00 UTC.",
@@ -629,9 +849,25 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         .join("\n");
   }
   return m.save(
-    { key: ext + ".reply", body: answer, private: true },
-    null,
-    JSON.stringify({ thread, kind: "assistant", parent: user.id, refs }),
+    {
+      key: done ? ext + ".retry." + done.id : ext + ".reply",
+      body: answer,
+      private: true,
+    },
+    done ? String(done.id) : null,
+    JSON.stringify({
+      thread,
+      kind: "assistant",
+      parent: user.id,
+      refs,
+      ...(offline || retryable || search.route === "error"
+        ? { retryable: true, requestKey: key }
+        : {}),
+      ...(memoryProject ? { memoryProject } : {}),
+      ...(finances || historyHasFinancialContext
+        ? { financialContext: true }
+        : {}),
+    }),
   );
 }
 export async function life(
@@ -639,6 +875,7 @@ export async function life(
   path: string,
   data: unknown,
   respond?: Dialogue,
+  writeGuard?: { financeAccess?: boolean },
 ) {
   switch (path) {
     case "photo": {
@@ -826,6 +1063,14 @@ export async function life(
         zone,
         ...meta
       } = item.parse(data);
+      if (meta.memoryProject)
+        meta.memoryProject = projectLabel(meta.memoryProject);
+      else if (
+        ["memory", "note", "task", "event", "document", "goal"].includes(
+          meta.kind,
+        )
+      )
+        meta.memoryProject = namedProject(body);
       if (meta.notify && !isReminderKind(meta.kind)) throw new Failure(400);
       const notify =
         isReminderKind(meta.kind) &&
@@ -920,6 +1165,8 @@ export async function life(
             ...meta,
             kind: "user",
             thread: format(old).meta.thread,
+            memoryProject: meta.memoryProject ?? format(old).meta.memoryProject,
+            memoryClass: format(old).meta.memoryClass,
           });
         } else if (!old || !kinds.safeParse(format(old).meta.kind).success)
           throw new Failure(409);
@@ -964,6 +1211,7 @@ export async function life(
         stored,
         share,
         meta.kind === "card" ? { image } : undefined,
+        writeGuard,
       );
     }
     case "versions": {
@@ -999,8 +1247,31 @@ export async function life(
       if (result[2].length) throw new Failure(423);
       return { ok: true };
     }
-    case "talk":
-      return talk(m, data, respond);
+    case "talk": {
+      const started = performance.now();
+      try {
+        return await talk(m, data, respond);
+      } catch (error) {
+        if (error instanceof Failure && error.code === 409) {
+          const request = data as {
+            key: string;
+            query: string;
+            thread: string;
+          };
+          const [finished] = await m.rows(
+            "SELECT a.id FROM messages u JOIN messages a ON u.id=json_extract(a.meta,'$.parent') WHERE u.external_id=? AND u.body=? AND json_extract(u.meta,'$.thread')=? AND a.active=1 AND json_extract(a.meta,'$.kind')='assistant' LIMIT 1",
+            "chat." + request.key,
+            request.query.trim(),
+            request.thread,
+          );
+          if (finished) return finished;
+        }
+        diagnostic("request-failed", { status: errorCode(error) });
+        throw error;
+      } finally {
+        diagnostic("request", { ms: Math.round(performance.now() - started) });
+      }
+    }
     default:
       throw new Failure(404);
   }

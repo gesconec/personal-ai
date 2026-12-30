@@ -2,6 +2,14 @@ import { z } from "zod";
 import { photoChanges } from "./card.js";
 import { vocabulary, conceptOverlap } from "./vocabulary.js";
 import { asksForCompletedDelivery, completionWeight } from "./delivery.js";
+import {
+  exactProjectFact,
+  historicalQuestion,
+  namedProject,
+  projectLabel,
+  queriedProjectField,
+} from "./memory-profile.js";
+import { diagnostic, errorCode } from "./assistant-runtime.js";
 export type Row = Record<string, string | number | null>;
 export type Statement = [string, ...(string | number | null)[]];
 export interface Store {
@@ -20,7 +28,7 @@ export class ProviderStatus extends Error {
 }
 export const uuid = z.uuid();
 export const secret = (s: string) =>
-  /парол[ья]|password|bearer\s|sk-[\w-]{10}|api[_ -]?key|токен|private key/i.test(
+  /парол[ья]|password|bearer\s|sk-[\w-]{10}|api[_ -]?key|токен|private key|\b\d{6,14}:[A-Za-z0-9_-]{30,}\b|\b(?:gh[pousr]_|github_pat_|cfut_)[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----/i.test(
     s,
   );
 export const message = z.strictObject({
@@ -121,6 +129,12 @@ const personalReference =
 const generalRequest =
   /^(?:(?:объясни|переведи|напиши|сколько будет|what is|explain|translate|write|how many|explica|écris|erkläre|o que é|اشرح)(?=$|[^\p{L}\p{M}])|[^。！？]{1,80}(?:説明して|翻訳して)[。！？]?$)/iu;
 function usesMemory(query: string) {
+  if (
+    /^(?:привет|здравствуй|спасибо|добрый день|пока|hello|hi|thanks|გამარჯობა|მადლობა)[!. ]*$/iu.test(
+      query,
+    )
+  )
+    return false;
   const personalKa =
     /(?:^|[^\p{L}])(?:ჩემ\p{L}*|ჩვენ\p{L}*|მაქვს|მყავს|მქონდა|მყავდა)(?!\p{L})/u;
   return (
@@ -219,6 +233,7 @@ export class Memory {
     meta = "{}",
     allowShare = false,
     attachment?: { image?: string | null },
+    guard?: { financeAccess?: boolean },
   ) {
     const { key, body, created, private: hidden } = message.parse(input);
     const id = crypto.randomUUID(),
@@ -228,7 +243,11 @@ export class Memory {
         "INSERT INTO messages(owner_id,id,external_id,body,created,private,revision,meta) SELECT 'local',?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM tombstones WHERE external_id=? OR id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=? AND active=1 AND private<=?)) " +
           "AND (json_extract(?,'$.parent') IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=json_extract(?,'$.parent') AND active=1)) " +
           "AND (json_extract(?,'$.vehicle') IS NULL OR EXISTS(SELECT 1 FROM messages WHERE active=1 AND json_extract(meta,'$.kind')='car' AND coalesce(json_extract(meta,'$.assetId'),id)=json_extract(?,'$.vehicle'))) " +
-          "AND NOT EXISTS(SELECT 1 FROM json_each(?,'$.refs') ref WHERE NOT EXISTS(SELECT 1 FROM messages WHERE id=ref.value AND active=1 AND private=0)) ON CONFLICT(owner_id,external_id) DO NOTHING",
+          "AND NOT EXISTS(SELECT 1 FROM json_each(?,'$.refs') ref WHERE NOT EXISTS(SELECT 1 FROM messages WHERE id=ref.value AND active=1 AND private=0)) " +
+          (guard?.financeAccess
+            ? "AND EXISTS(SELECT 1 FROM messages WHERE owner_id='local' AND active=1 AND json_extract(meta,'$.kind')='book' AND json_extract(body,'$.assistantAccess')=1) "
+            : "") +
+          "ON CONFLICT(owner_id,external_id) DO NOTHING",
         id,
         key,
         body,
@@ -320,10 +339,10 @@ export class Memory {
     const id = String(job.id);
     try {
       const [m] = await this.rows(
-        "SELECT body,active FROM messages WHERE id=? AND private=0 AND coalesce(json_extract(meta,'$.kind'),'')<>'finance'",
+        "SELECT body,active,json_extract(meta,'$.memoryProject') AS project FROM messages WHERE id=? AND private=0 AND coalesce(json_extract(meta,'$.kind'),'')<>'finance'",
         id,
       );
-      if (!m?.active) {
+      if (!m?.active || secret(String(m.body))) {
         await this.rows(
           "UPDATE jobs SET state='done',lease=NULL WHERE id=? AND lease=?",
           id,
@@ -365,17 +384,23 @@ export class Memory {
         if (i + 1200 >= body.length) break;
       }
       const exact = /^!([\p{L} ]{2,60}): ([^?\n]{1,250})$/u.exec(body);
-      if (exact)
+      const fact = exact
+        ? { field: exact[1].toLowerCase(), value: exact[2], quote: body }
+        : exactProjectFact(
+            body,
+            typeof m.project === "string" ? m.project : undefined,
+          );
+      if (fact)
         batch.push([
           "INSERT OR REPLACE INTO facts SELECT owner_id,id,?,?,?,'confirmed'" +
             guard,
-          exact[1].toLowerCase(),
-          exact[2],
-          body,
+          fact.field,
+          fact.value,
+          fact.quote,
           id,
           lease,
         ]);
-      if (this.ai.extract && !exact) {
+      if (this.ai.extract && !fact) {
         const data = await this.ai
           .extract(body)
           .then((raw) => candidates.parse(raw))
@@ -418,7 +443,12 @@ export class Memory {
         lease,
       ]);
       await this.store.batch(batch);
-    } catch {
+    } catch (error) {
+      diagnostic("index", {
+        status: errorCode(error),
+        attempt: Number(job.attempt),
+        ok: false,
+      });
       await this.rows(
         "UPDATE jobs SET state=?,due=?,lease=NULL WHERE id=? AND lease=?",
         Number(job.attempt) >= 5 ? "dead" : "pending",
@@ -438,18 +468,30 @@ export class Memory {
     total?: number;
   }> {
     const { query, mode, budget, filters } = search.parse(input);
+    const project = filters.project
+      ? projectLabel(filters.project)
+      : namedProject(query);
     const route =
-      mode === "auto" ? (usesMemory(query) ? "mixed" : "none") : mode;
+      mode === "auto"
+        ? project || usesMemory(query)
+          ? "mixed"
+          : "none"
+        : mode;
     const partial: string[] = [];
     let vectorBackend: string | undefined;
     if (route === "none" || secret(query))
       return { route: "none", sources: [], partial };
     const scope =
       "m.active=1 AND m.private=0 AND coalesce(json_extract(m.meta,'$.kind'),'')<>'finance' AND m.created>=? AND m.created<?" +
-      (this.web ? " AND m.external_id NOT LIKE 'smoke-e5-%'" : "");
+      (this.web ? " AND m.external_id NOT LIKE 'smoke-e5-%'" : "") +
+      (project ? " AND json_extract(m.meta,'$.memoryProject')=?" : "") +
+      (!historicalQuestion(query) && !filters.from && !filters.to
+        ? " AND coalesce(json_extract(m.meta,'$.archived'),0)=0"
+        : "");
     const range = [
       filters.from ? new Date(filters.from).toISOString() : "",
       filters.to ? new Date(filters.to).toISOString() : "Z",
+      ...(project ? [project] : []),
     ];
     const field = (filters.field ?? query).toLowerCase();
     if (route === "aggregate") {
@@ -468,34 +510,45 @@ export class Memory {
         ...tokens.filter((t) => t.startsWith("=")).map((t) => "@" + t.slice(1)),
       ]),
     ].slice(0, 32);
-    const channels: Row[][] = [];
-    if (route !== "semantic") {
-      channels.push(
-        await this.rows(
-          "SELECT m.id FROM facts f JOIN messages m USING(id) WHERE f.status='confirmed' AND f.field=? AND " +
-            scope +
-            " LIMIT 40",
-          field,
-          ...range,
-        ),
-      );
-      if (route !== "exact")
-        channels.push(
-          await this.rows(
-            "SELECT m.id,sum(CASE substr(term,1,1) WHEN ':' THEN 9 WHEN '#' THEN 3 WHEN '=' THEN 4 WHEN '@' THEN 2 ELSE 1 END) hits FROM terms t JOIN messages m USING(id) WHERE t.owner_id='local' AND term IN(SELECT value FROM json_each(?)) AND " +
-              scope +
-              " GROUP BY m.id ORDER BY hits DESC,m.created DESC,m.external_id LIMIT 40",
-            JSON.stringify(keys),
-            ...range,
-          ),
-        );
-    }
+    const lexical: Promise<Row[][]> =
+      route === "semantic"
+        ? Promise.resolve([])
+        : this.store
+            .batch([
+              [
+                "SELECT m.id FROM facts f JOIN messages m USING(id) WHERE f.status='confirmed' AND f.field=? AND " +
+                  scope +
+                  " ORDER BY m.created DESC,m.rowid DESC LIMIT 40",
+                field,
+                ...range,
+              ],
+              ...(route === "exact"
+                ? []
+                : [
+                    [
+                      "SELECT m.id,sum(CASE substr(term,1,1) WHEN ':' THEN 9 WHEN '#' THEN 3 WHEN '=' THEN 4 WHEN '@' THEN 2 ELSE 1 END) hits FROM terms t JOIN messages m USING(id) WHERE t.owner_id='local' AND term IN(SELECT value FROM json_each(?)) AND " +
+                        scope +
+                        " GROUP BY m.id ORDER BY hits DESC,m.created DESC,m.external_id LIMIT 40",
+                      JSON.stringify(keys),
+                      ...range,
+                    ] as Statement,
+                  ]),
+            ])
+            .catch((error) => {
+              diagnostic("memory-lexical", {
+                ok: false,
+                status: errorCode(error),
+              });
+              partial.push("lexical");
+              return route === "exact" ? [[]] : [[], []];
+            });
+    const semantic: Row[][] = [];
     if (["semantic", "mixed"].includes(route)) {
       try {
         if (!this.ai.embed || secret(query)) throw Error();
         const q = unit(await this.ai.embed(query, "query"));
         let scores = new Map<string, number>();
-        if (this.ai.nearest && !filters.from && !filters.to) {
+        if (this.ai.nearest && !filters.from && !filters.to && !project) {
           try {
             scores = await this.ai.nearest(this, q);
             if (scores.size) vectorBackend = "vectorize";
@@ -529,7 +582,7 @@ export class Memory {
           partial.push("recent_vectors");
         }
         if (!scores.size) partial.push("empty_vector");
-        channels.push(
+        semantic.push(
           [...scores]
             .sort((a, b) => b[1] - a[1])
             .slice(0, 40)
@@ -537,13 +590,15 @@ export class Memory {
         );
       } catch {
         partial.push("vector");
-        if (route === "semantic")
-          return {
-            ...(await this.search({ ...search.parse(input), mode: "lexical" })),
-            partial,
-          };
       }
     }
+    const channels = [...(await lexical), ...semantic];
+    if (route === "semantic" && partial.includes("vector"))
+      return {
+        ...(await this.search({ ...search.parse(input), mode: "lexical" })),
+        partial,
+      };
+
     const rank = new Map<string, number>();
     // A single shared word can be a function word in another language.
     // Keep it for recall, but let semantic order decide between close matches.
@@ -562,16 +617,46 @@ export class Memory {
           rank.set(id, (rank.get(id) ?? 0) + Math.min(hits, 20) * 0.003);
       }
     }
+    const projectFacts = project
+      ? await this.rows(
+          "SELECT m.id,f.field,f.value,m.created FROM facts f JOIN messages m USING(id) WHERE f.status='confirmed' AND " +
+            scope +
+            " ORDER BY m.created DESC,m.rowid DESC LIMIT 40",
+          ...range,
+        )
+      : [];
+    const newestByField = new Map<string, Row>();
+    const historical =
+      historicalQuestion(query) || !!(filters.from || filters.to);
+    const requestedField = queriedProjectField(query);
+    for (const fact of projectFacts) {
+      const label = String(fact.field);
+      if (!newestByField.has(label)) {
+        newestByField.set(label, fact);
+        if (!historical && (!requestedField || label === requestedField))
+          rank.set(
+            String(fact.id),
+            Math.max(rank.get(String(fact.id)) ?? 0, 0.99),
+          );
+      }
+    }
+    const superseded = new Set(
+      projectFacts
+        .filter((f) => newestByField.get(String(f.field))?.id !== f.id)
+        .map((f) => f.id),
+    );
     const pool = [...rank]
       .sort((a, b) => b[1] - a[1])
       .slice(0, 30)
       .map(([id]) => id);
-    const rows = await this.rows(
-      "SELECT m.id,m.body,m.created FROM messages m WHERE m.id IN(SELECT value FROM json_each(?)) AND " +
-        scope,
-      JSON.stringify(pool),
-      ...range,
-    );
+    const rows = (
+      await this.rows(
+        "SELECT m.id,m.body,m.created,json_extract(m.meta,'$.memoryClass') AS memoryClass FROM messages m WHERE m.id IN(SELECT value FROM json_each(?)) AND " +
+          scope,
+        JSON.stringify(pool),
+        ...range,
+      )
+    ).filter((row) => !secret(String(row.body)));
     const numbers = tokens.filter((token) => token.startsWith("="));
     if (
       route === "mixed" &&
@@ -636,14 +721,39 @@ export class Memory {
       scored.sort((a, b) => b.overlap - a.overlap);
       pool.splice(0, head.length, ...scored.map((r) => r.id));
     }
+    const current = requestedField && newestByField.get(requestedField);
+    if (!historical && current) {
+      const position = pool.indexOf(String(current.id));
+      if (position > 0) pool.unshift(...pool.splice(position, 1));
+    }
     const sources: Row[] = [];
     let left = budget;
     const seen = new Set<string>();
     for (const id of pool) {
       const row = rows.find((r) => r.id === id);
-      if (!row || seen.has(String(row.body))) continue;
-      seen.add(String(row.body));
-      const full = { ...row, url: "/v1/memory/sources/" + id };
+      if (!row) continue;
+      const content = String(row.body)
+        .normalize("NFKC")
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .trim();
+      if (seen.has(content)) continue;
+      seen.add(content);
+      const full = {
+        ...row,
+        url: "/v1/memory/sources/" + id,
+        ...(project
+          ? {
+              project,
+              relevance: "project",
+              ...(superseded.has(row.id)
+                ? { factStatus: "historical" }
+                : [...newestByField.values()].some((f) => f.id === row.id)
+                  ? { factStatus: "current" }
+                  : {}),
+            }
+          : {}),
+      };
       const source =
         byteSize(full) <= left ? full : fittingExcerpt(full, keys, left);
       if (!source) {
@@ -724,6 +834,7 @@ export const search = z.strictObject({
       from: z.iso.datetime().optional(),
       to: z.iso.datetime().optional(),
       field: z.string().max(100).optional(),
+      project: z.string().trim().min(1).max(80).optional(),
     })
     .default({}),
   budget: z.number().int().min(256).max(32000).default(6000),

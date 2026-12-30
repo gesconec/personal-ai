@@ -32,14 +32,28 @@ export type ReminderPlanner = (input: {
   zone: string;
   history: { kind: string; body: string }[];
 }) => Promise<Draft[] | null>;
-export const reminderRequest = (query: string) =>
-  /^(?:пожалуйста[, ]+)?(?:поставь|создай|добавь|запланируй|назначь|установи|запиши|организуй)(?!\p{L})/iu.test(
-    query,
-  )
-    ? /задач|календар|событи|встреч|напоминан|уведомлен/iu.test(query)
-    : /^(?:пожалуйста[, ]+)?(?:просто\s+напомни|напомни(?!\s+(?:как|где|кто|почему|сколько|како[йеяе]))|remind me|(?:create|add|schedule) (?:a |an )?(?:task|event|reminder|meeting)|შემახსენე|დაამატე.{0,20}(?:შეხვედრ|დავალებ|შეხსენებ))/iu.test(
-        query,
-      );
+function isReminderRequest(query: string) {
+  return (
+    /^(?:пожалуйста[, ]+)?(?:(?:просто\s+)?напомни(?!\s+(?:мне\s+)?(?:как|где|кто|почему|сколько|како[йеяе])(?!\p{L}))|remind me|(?:create|add|schedule) (?:a |an )?(?:task|event|reminder|meeting)|შემახსენე|დაამატე.{0,20}(?:შეხვედრ|დავალებ|შეხსენებ))/iu.test(
+      query,
+    ) ||
+    (/^(?:пожалуйста[, ]+)?(?:поставь|создай|добавь|запланируй|назначь|установи|запиши|организуй)(?!\p{L})/iu.test(
+      query,
+    ) &&
+      /задач|календар|событи|встреч|напоминан|уведомлен/iu.test(query))
+  );
+}
+function commandParts(query: string) {
+  return query.split(
+    /(?:,\s*|\s+(?:и|а|and)\s+)(?=(?:просто\s+напомни|напомни|создай|добавь|запиши|поставь|назначь|запланируй|remind|add|schedule|create)\s)/iu,
+  );
+}
+export function reminderPart(query: string) {
+  const parts = commandParts(query);
+  const selected = parts.filter(isReminderRequest);
+  return selected.length ? selected.join(", ") : null;
+}
+export const reminderRequest = (query: string) => reminderPart(query) !== null;
 
 export function localClock(ms: number, zone: string, seconds = false) {
   const parts = new Intl.DateTimeFormat("sv-SE", {
@@ -100,8 +114,9 @@ export async function interpretReminder(
     /послезавтра|завтра|сегодня|tomorrow|today|ხვალ|დღეს/iu,
   )?.[0];
   const time = query
-    .match(/(?<!\d)([01]?\d|2[0-3])[:.]([0-5]\d)(?!\d)/)
+    .match(/(?<!\d)([01]?\d|2[0-3])[:.]([0-5]\d)(?::([0-5]\d))?(?!\d)/)
     ?.slice(1)
+    .filter(Boolean)
     .map((n) => n.padStart(2, "0"))
     .join(":");
   let date = iso ?? null;
@@ -192,6 +207,27 @@ export async function interpretReminders(
           .map((item) => reminderDraft.safeParse(item))
           .filter((r) => r.success)
           .map((r) => r.data);
+        if (valid.length === 1) {
+          const localDraft = await interpretReminder(query, now, zone);
+          const oneDate =
+            (query.match(/\b\d{4}-\d{2}-\d{2}\b/g)?.length ?? 0) === 1 ||
+            (query.match(
+              /послезавтра|завтра|сегодня|tomorrow|today|ხვალ|დღეს/giu,
+            )?.length ?? 0) === 1;
+          const oneTime =
+            (query.match(/(?<!\d)\d{1,2}:\d{2}(?::\d{2})?/g)?.length ?? 0) ===
+            1;
+          if (localDraft) {
+            if (oneDate && localDraft.date) valid[0].date = localDraft.date;
+            if (oneTime && localDraft.time) valid[0].time = localDraft.time;
+            if (/^просто напомни|^отдельное напоминание/iu.test(query))
+              valid[0].kind = "reminder";
+            else if (/^(?:создай|добавь|поставь)\s+задач/iu.test(query))
+              valid[0].kind = "task";
+            else if (/в календарь|\bin (?:the )?calendar\b/iu.test(query))
+              valid[0].kind = "event";
+          }
+        }
         if (valid.length) return valid;
       }
     } catch {

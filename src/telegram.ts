@@ -141,13 +141,19 @@ export async function telegram(
   const { message } = update.data;
   const { chat, from, message_id } = message;
   if (String(from.id) !== owner || String(chat.id) !== owner) return ack();
+  const [thread, originalKey] = await Promise.all([
+    stableId("life.telegram.thread." + owner),
+    stableId("life.telegram.message." + owner + "." + message_id),
+  ]);
+  let key = originalKey;
+  let retry = false;
 
   const send = (answer: string) =>
     Response.json(
       {
         method: "sendMessage",
         chat_id: chat.id,
-        text: answer,
+        text: Array.from(answer).slice(0, 4096).join(""),
         link_preview_options: { is_disabled: true },
         reply_parameters: { message_id, allow_sending_without_reply: true },
       },
@@ -163,7 +169,13 @@ export async function telegram(
       return send("⚠️ Голосовое слишком длинное — до 5 минут.");
     if ((message.voice.file_size ?? 0) > VOICE_MAX_BYTES)
       return send("⚠️ Голосовое слишком большое.");
-    const transcribed = await transcribeVoice(config, message.voice);
+    const [prior] = await memory.rows(
+      "SELECT body FROM messages WHERE external_id=?",
+      "chat." + key,
+    );
+    const transcribed = prior
+      ? String(prior.body)
+      : await transcribeVoice(config, message.voice);
     if (!transcribed)
       return send(
         "🎤 Не удалось распознать голосовое. Попробуй ещё раз или напиши текстом.",
@@ -190,21 +202,27 @@ export async function telegram(
   }
   if (/^\/(?:start|help)(?:@\w+)?(?:\s|$)/i.test(text))
     return send(
-      "👋 Привет! Это ассистент Life OS. Напиши вопрос или то, что нужно запомнить — диалог появится в разделе «Диалоги» на сайте.\n📱 Команда /app откроет приложение прямо в Telegram.",
+      "👋 Привет! Это ассистент Life OS. Диалог появится в разделе «Диалоги» на сайте.\n📱 /app открывает приложение. /retry повторяет последний ответ после сбоя.",
     );
+  if (/^\/retry(?:@\w+)?(?:\s|$)/i.test(text)) {
+    const [failed] = await memory.rows(
+      "SELECT p.body,json_extract(m.meta,'$.requestKey') AS key FROM messages m JOIN messages p ON p.id=json_extract(m.meta,'$.parent') WHERE m.active=1 AND p.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind')='assistant' AND json_extract(m.meta,'$.retryable')=1 ORDER BY m.rowid DESC LIMIT 1",
+      thread,
+    );
+    if (!failed) return send("Нет ответа, ожидающего повторной попытки.");
+    text = String(failed.body);
+    key = String(failed.key);
+    retry = true;
+  }
   if (text.length > 1000)
     return send("⚠️ Отправь сообщение длиной до 1000 символов.");
 
-  const [thread, key] = await Promise.all([
-    stableId("life.telegram.thread." + owner),
-    stableId("life.telegram.message." + owner + "." + message_id),
-  ]);
   memory.web = true;
   try {
     const reply = (await life(
       memory,
       "talk",
-      { thread, key, query: text },
+      { thread, key, query: text, ...(retry ? { retry } : {}) },
       memory.ai.respond,
     )) as { id: string };
     const [saved] = await memory.rows(
@@ -213,7 +231,16 @@ export async function telegram(
     );
     if (!saved) return ack();
     const answer = String(saved.body);
-    return send(voice ? "🎤 Распознал: «" + text + "»\n\n" + answer : answer);
+    const prefix = Array.from(text).slice(0, 260).join("");
+    return send(
+      voice
+        ? "🎤 Распознал: «" +
+            prefix +
+            (prefix.length < text.length ? "…" : "") +
+            "»\n\n" +
+            answer
+        : answer,
+    );
   } catch (error) {
     if (error instanceof Failure && error.code === 422)
       return send(

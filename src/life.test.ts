@@ -871,7 +871,7 @@ test("respond searches the web for external questions and cites sources", async 
       personal: false,
     });
     assert.equal(tavilyCalls, 1);
-    assert.equal(deepseekCalls, 2);
+    assert.equal(deepseekCalls, 1);
     assert.match(result.answer, /2\.7 GEL/);
     assert.match(result.answer, /example\.com\/rate/);
     assert.deepEqual(result.ids, []);
@@ -1725,6 +1725,394 @@ test("daily limit still permits unverified links to non-private sources in Georg
   assert.match(answer.body, /суточный лимит/);
   assert.match(answer.body, /не проверен/);
 });
+test("one concurrent multi-entry request keeps one plan and two ledger entries", async () => {
+  let plans = 0;
+  const memory = new Memory(new Local(), {
+    planFinance: async () => {
+      plans++;
+      return [10, 20].map((amount) => ({
+        amount,
+        currency: "GEL",
+        direction: "in" as const,
+        account: null,
+        category: null,
+        note: "Проверка",
+        date: null,
+      }));
+    },
+  });
+  const { post } = client(memory);
+  const db = await post("life/garage");
+  await post("life/book", {
+    key: id(),
+    version: db.bookVersion,
+    value: { ...db.book, assistantAccess: true },
+  });
+  const command = {
+    key: id(),
+    thread: id(),
+    query: "Добавь 10 лари и 20 лари",
+  };
+  const [first, second] = await Promise.all([
+    post("life/talk", command),
+    post("life/talk", command),
+  ]);
+  assert.equal(first.id, second.id);
+  assert.equal(
+    (await post("life/list", { section: "finance" })).items.length,
+    2,
+  );
+  assert.equal(
+    (
+      await memory.rows(
+        "SELECT id FROM messages WHERE json_extract(meta,'$.kind')='action-plan'",
+      )
+    ).length,
+    1,
+  );
+  const before = plans;
+  await post("life/talk", {
+    ...command,
+    key: id(),
+    query: "Я оплатил 20 лари, не записывай",
+  });
+  assert.equal(plans, before);
+  assert.equal(
+    (await post("life/list", { section: "finance" })).items.length,
+    2,
+  );
+});
+
+test("switching finance access off filters historical amounts and the mixed action model input", async () => {
+  let payload: Parameters<Dialogue>[0] | undefined;
+  let mixed = 0;
+  const memory = new Memory(
+    new Local(),
+    {
+      respond: async (input) => {
+        payload = input;
+        return {
+          answer: input.finances ? "Остаток 20.00 GEL" : "Разговор",
+          ids: [],
+        };
+      },
+      planActions: async () => {
+        mixed++;
+        return { finance: [], reminders: [] };
+      },
+    },
+    () => Date.UTC(2026, 0, 13, 10),
+  );
+  const { post } = client(memory);
+  const { book } = await post("life/garage");
+  const value = {
+    ...book,
+    assistantAccess: true,
+    openings: [{ name: "Пробный", currency: "GEL", opening: 2000 }],
+  };
+  const enabled = await post("life/book", { key: id(), version: null, value });
+  const thread = id();
+  const ask = (query: string) =>
+    post("life/talk", { thread, query, key: id() });
+  await ask("Покажи остаток");
+  assert.ok(payload?.finances);
+  await post("life/book", {
+    key: id(),
+    version: enabled.id,
+    value: { ...value, assistantAccess: false },
+  });
+  await ask("Продолжим");
+  assert.ok(!JSON.stringify(payload?.history).includes("20.00 GEL"));
+  await ask("Добавь 10 лари и создай напоминание завтра в 18:00 забрать ключи");
+  assert.equal(mixed, 0);
+  assert.equal(
+    (await post("life/list", { section: "finance" })).items.length,
+    0,
+  );
+});
+
+test("project memory holds the newest explicit fact, retains history and survives restoration", async () => {
+  const db = new Local();
+  let now = Date.UTC(2026, 0, 13, 10);
+  const m = new Memory(db, {}, () => now);
+  const { post } = client(m);
+  async function say(query: string, thread = id()) {
+    return post("life/talk", { thread, query, key: id() });
+  }
+  const atlas = id();
+  await say("Проект «Атлас»: движок Unity.", atlas);
+  now += 1000;
+  await say("Проект «Нева»: движок Defold.");
+  now += 1000;
+  await say("Проект «Атлас»: перешли на Godot.", atlas);
+  await say("Допустим, проект «Атлас» использует Unreal.");
+  await say("Спасибо!");
+  assert.equal(
+    (await post("life/list", { section: "memory" })).items.length,
+    3,
+  );
+  while (await m.work()) {}
+  const safeKey = randomBytes(32);
+  const restored = new Local();
+  await restore(restored, await backup(db, safeKey), safeKey, new Local());
+  const copy = new Memory(restored);
+  const found = await copy.search({
+    query: "Какой сейчас движок у проекта «Атлас»?",
+    mode: "mixed",
+  });
+  assert.match(String(found.sources[0].body), /Godot/);
+  assert.equal(found.sources[0].factStatus, "current");
+  assert.ok(
+    !found.sources.some(
+      (row) =>
+        String(row.body).includes("Defold") ||
+        String(row.body).includes("Unreal"),
+    ),
+  );
+  const past = await copy.search({
+    query: "Какой движок проекта «Атлас» был раньше?",
+    mode: "mixed",
+  });
+  assert.ok(
+    past.sources.some(
+      (row) =>
+        row.factStatus === "historical" && String(row.body).includes("Unity"),
+    ),
+  );
+  const neva = await copy.search({
+    query: "Движок",
+    filters: { project: "нева" },
+  });
+  assert.match(String(neva.sources[0].body), /Defold/);
+  await say("База данных: SQLite.", atlas);
+  now += 1000;
+  await say("База данных: PostgreSQL.", atlas);
+  while (await m.work()) {}
+  const database = await m.search({
+    query: "Какая база данных у проекта «Атлас»?",
+    mode: "mixed",
+  });
+  assert.match(String(database.sources[0].body), /PostgreSQL/);
+  assert.equal(database.sources[0].factStatus, "current");
+});
+
+test("an offline reply can be replaced on demand without saving the question again", async () => {
+  const m = new Memory(new Local(), {
+    respond: async () => {
+      throw new Error("temporary");
+    },
+  });
+  const { post } = client(m);
+  const thread = id(),
+    key = id(),
+    query = "Сколько будет 8 плюс 4?";
+  const command = { thread, key, query };
+  const offline = await post("life/talk", command);
+  assert.equal(
+    (await post("life/versions", { id: offline.id }))[0].meta.retryable,
+    true,
+  );
+  m.ai.respond = async () => ({ answer: "12", ids: [] });
+  const online = await post("life/talk", { ...command, retry: true });
+  const flow = (await post("life/list", { section: "chat", thread })).items;
+  assert.equal(flow.length, 2);
+  assert.equal(flow[0].id, online.id);
+  assert.equal(flow[0].body, "12");
+  assert.equal((await post("life/talk", command)).id, online.id);
+});
+
+test("a failed memory lookup leaves the dialogue usable", async () => {
+  const m = new Memory(new Local(), {
+    respond: async () => ({ answer: "Ответ на текущий вопрос", ids: [] }),
+  });
+  m.search = async () => {
+    throw new Error("synthetic memory outage");
+  };
+  const { post } = client(m);
+  const reply = await post("life/talk", {
+    thread: id(),
+    key: id(),
+    query: "Расскажи о фильтрах фотографий",
+  });
+  assert.equal(
+    (await post("life/versions", { id: reply.id }))[0].body,
+    "Ответ на текущий вопрос",
+  );
+});
+
+test("greetings skip memory and a project question is not sent to web search", async () => {
+  const actualFetch = globalThis.fetch;
+  const m = new Memory(
+    new Local(),
+    deepseek({
+      DEEPSEEK_API_KEY: "mock",
+      DEEPSEEK_MODEL: "mock",
+      TAVILY_API_KEY: "mock",
+    }),
+  );
+  const actualSearch = m.search.bind(m);
+  let searches = 0;
+  m.search = (input) => {
+    searches++;
+    return actualSearch(input);
+  };
+  const { post } = client(m);
+  const ask = (query: string) =>
+    post("life/talk", { thread: id(), key: id(), query });
+  const urls: string[] = [];
+  try {
+    globalThis.fetch = async (url) => {
+      urls.push(String(url));
+      assert.match(String(url), /api\.deepseek\.com/);
+      return Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                answer: "Ответ без поиска в интернете",
+                ids: [],
+                search: "публичная формулировка, которую предложила модель",
+              }),
+            },
+          },
+        ],
+      });
+    };
+    await ask("გამარჯობა");
+    assert.equal(searches, 0);
+    await ask("Последние новости проекта «Атлас»?");
+    assert.equal(searches, 1);
+    assert.ok(urls.every((url) => url.includes("api.deepseek.com")));
+  } finally {
+    globalThis.fetch = actualFetch;
+  }
+});
+
+test("web failure is retried with no model claim when the search never succeeded", async () => {
+  const old = globalThis.fetch;
+  let calls = 0;
+  const provider = deepseek({
+    DEEPSEEK_API_KEY: "mock",
+    DEEPSEEK_MODEL: "mock",
+    TAVILY_API_KEY: "mock",
+  });
+  try {
+    globalThis.fetch = async (url) => {
+      assert.match(String(url), /api\.tavily\.com/);
+      calls++;
+      return new Response("down", { status: 503 });
+    };
+    const result = await provider.respond!({
+      query: "Последние новости",
+      history: [],
+      evidence: [],
+      preferences: {},
+      personal: false,
+    });
+    assert.equal(calls, 2);
+    assert.match(result.answer, /временно недоступен/);
+    assert.equal(result.retryable, true);
+  } finally {
+    globalThis.fetch = old;
+  }
+});
+
+test("empty web results get a simpler query and links come only from returned sources", async () => {
+  const original = globalThis.fetch;
+  const queries: string[] = [];
+  const ai = deepseek({
+    DEEPSEEK_API_KEY: "mock",
+    DEEPSEEK_MODEL: "mock",
+    TAVILY_API_KEY: "mock",
+  });
+  try {
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes("tavily")) {
+        queries.push(JSON.parse(String(opts?.body)).query);
+        return Response.json({
+          results:
+            queries.length === 1
+              ? []
+              : [
+                  {
+                    title: "Официальные данные",
+                    url: "https://example.com/source",
+                    content: "Проверяемый текст",
+                  },
+                ],
+        });
+      }
+      return Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                answer: "Есть данные https://example.net/invented",
+                ids: [],
+              }),
+            },
+          },
+        ],
+      });
+    };
+    const result = await ai.respond!({
+      query: "Какой сейчас курс лари?",
+      preferences: {},
+      history: [],
+      evidence: [],
+      personal: false,
+    });
+    assert.equal(queries.length, 2);
+    assert.notEqual(queries[0], queries[1]);
+    assert.match(result.answer, /example\.com\/source/);
+    assert.doesNotMatch(result.answer, /example\.net/);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("a retryable model error recovers without executing web tools for an analytical question", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  const m = new Memory(
+    new Local(),
+    deepseek({ DEEPSEEK_API_KEY: "mock", DEEPSEEK_MODEL: "mock" }),
+  );
+  const { post } = client(m);
+  try {
+    globalThis.fetch = async (url) => {
+      assert.match(String(url), /api\.deepseek\.com/);
+      if (++calls === 1) return new Response(null, { status: 503 });
+      return Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                answer:
+                  "Проверьте предположения, затем сравните альтернативы по одинаковым критериям.",
+                ids: [],
+              }),
+            },
+          },
+        ],
+      });
+    };
+    const response = await post("life/talk", {
+      key: id(),
+      thread: id(),
+      query:
+        "Объясни метод принятия решений при нескольких противоречащих целях.",
+    });
+    assert.equal(calls, 2);
+    assert.match(
+      (await post("life/versions", { id: response.id }))[0].body,
+      /одинаковым критериям/,
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("unavailable provider preserves chat and unsupported references are rejected", async () => {
   const m = new Memory(new Local()),
     { post } = client(m);

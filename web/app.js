@@ -876,6 +876,23 @@ async function sectionData(payload) {
   }
   return result;
 }
+function chatText(body) {
+  return body
+    .split(/(https?:\/\/[^\s<>]+[^\s<>.,!?;:])/g)
+    .map((part, index) => {
+      if (index % 2 === 0 || !URL.canParse(part)) return esc(part);
+      const url = new URL(part);
+      if (!["http:", "https:"].includes(url.protocol)) return esc(part);
+      return (
+        '<a href="' +
+        esc(url.href) +
+        '" target="_blank" rel="noopener noreferrer">' +
+        esc(part) +
+        "</a>"
+      );
+    })
+    .join("");
+}
 function chat() {
   const log = rows.filter((r) => r.meta.thread === thread).reverse();
   return (
@@ -898,7 +915,17 @@ function chat() {
               date(r.created, { hour: "2-digit", minute: "2-digit" }) +
               icon("view:" + r.id, "ellipsis", "Открыть запись") +
               "</small>" +
-              esc(r.body) +
+              chatText(r.body) +
+              (r.meta.retryable && r.meta.requestKey
+                ? "<div>" +
+                  btn(
+                    "retryTalk:" + r.id,
+                    "Повторить ответ",
+                    "rotate-ccw",
+                    "link",
+                  ) +
+                  "</div>"
+                : "") +
               (r.meta.refs?.length
                 ? '<div class="flex wrap">' +
                   r.meta.refs
@@ -1867,6 +1894,26 @@ async function act(action) {
       );
     case "close":
       return swipeBack();
+    case "retryTalk": {
+      const prompt = rows.find((row) => row.id === r?.meta.parent);
+      if (!prompt || !r.meta.requestKey) return;
+      pending = true;
+      try {
+        notify("Повторяю запрос…");
+        await api("talk", {
+          thread,
+          key: r.meta.requestKey,
+          query: prompt.body,
+          zone: pref.zone,
+          retry: true,
+        });
+        await load();
+        render();
+      } finally {
+        pending = false;
+      }
+      return;
+    }
     case "thread": {
       const oldThread = thread;
       const nextThread = key || id();

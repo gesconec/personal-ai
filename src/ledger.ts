@@ -145,11 +145,24 @@ export function financeActionRequest(query: string) {
     )
   )
     return false;
-  if (/\bне\s+(?:добавляй|вноси|записывай|трать)/iu.test(query)) return false;
+  if (
+    /(?:^|[^\p{L}])(?:не\s+(?:добавляй|добавь|вноси|внеси|записывай|запиши|сохраняй)|(?:don't|do not)\s+(?:add|record|save)|არ\s+(?:დაამატო|ჩაწერო))(?!\p{L})/iu.test(
+      query,
+    )
+  )
+    return false;
   return (
     /(?:добав|внес|запиш|записал|начисл|получил|заработал|потратил|оплатил|купил|заплатил|отдал|положил|снял|вернул|\badd\b|\bspent\b|\bspend\b|\bpaid\b|\bpay\b|\bbought\b|\bbuy\b|\bearned\b|\breceived\b|\bdeposit\b|დამატ|დავხარჯ|გადავიხად|მივიღ)/iu.test(
       query,
-    ) && /\d/.test(query)
+    ) &&
+    /\d/.test(
+      query
+        .replace(/\b\d{4}-\d{2}-\d{2}\b|(?<!\d)\d{1,2}:\d{2}(?::\d{2})?/g, "")
+        .replace(
+          /(?:через|\bin)\s+\d+\s*(?:сек\p{L}*|мин\p{L}*|час\p{L}*|seconds?|minutes?|hours?)/giu,
+          "",
+        ),
+    )
   );
 }
 
