@@ -4,6 +4,8 @@
 
 В меню «Остальные» доступны «Финансы» и «Гараж», если вы ещё не перенесли их в основное меню. Добавьте автомобиль и нажмите «Расход» на карточке, чтобы связать операцию с машиной.
 
+В разделе «Настройки → Модель ассистента» можно подключить свой ключ DeepSeek, Gemini или OpenAI. После успешной проверки выбранная модель отвечает на сайте и в Telegram. [Настройка и хранение ключей](docs/adr/0013-model-settings.md).
+
 [Тестовый сайт](https://personal-ai-memory-staging.konungatt.workers.dev/) работает для одного владельца. На основном компьютере запустите tools/open-life.cmd и введите одноразовый код. Пока используйте только вымышленные сведения.
 
 [ТЗ](docs/LIFE_OS_SPEC.md) · [Статус](docs/PROJECT_STATUS.md) · [План](docs/ROADMAP.md) · [Архитектура](docs/ARCHITECTURE.md) · [Память](docs/MEMORY_ENGINE.md) · [Схема](docs/DATABASE_SCHEMA.md) · [Безопасность](docs/SECURITY.md) · [Восстановление](docs/BACKUP_AND_RESTORE.md) · [Проверки](docs/TEST_REPORT.md) · [Изменения](docs/CHANGELOG.md)

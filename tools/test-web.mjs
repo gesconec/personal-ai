@@ -9,6 +9,19 @@ import { handle } from "../dist/worker.js";
 
 const m = new Memory(new Local());
 const secret = randomBytes(32).toString("hex");
+const modelEnv = { MODEL_SETTINGS_SECRET: randomBytes(32).toString("hex") };
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (String(url).startsWith("https://generativelanguage.googleapis.com/")) {
+    assert.equal(init.headers["x-goog-api-key"], "browser-test-gemini-key");
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }],
+    });
+  }
+  if (String(url).startsWith("https://api.openai.com/"))
+    return new Response(null, { status: 401 });
+  return originalFetch(url, init);
+};
 const types = {
   "/sw.js": "text/javascript",
   "/manifest.webmanifest": "application/manifest+json",
@@ -45,6 +58,7 @@ const server = createServer(async (req, res) => {
       }),
       secret,
       m,
+      modelEnv,
     );
     res.writeHead(result.status, Object.fromEntries(result.headers));
     res.end(await result.text());
@@ -469,6 +483,23 @@ try {
   await act("page:home");
   await visible(".hero");
   await act("page:settings");
+  await visible("#model-connect");
+  const modelForm = "#model-connect";
+  await one(modelForm + " [name=provider]").selectOption("gemini");
+  await one(modelForm + " [name=key]").fill("browser-test-gemini-key");
+  await click(modelForm + " .primary");
+  await visible('#model-feedback:has-text("Модель подключена")');
+  assert.equal(await one(modelForm + " [name=key]").inputValue(), "");
+  assert.ok(
+    (await one("#model-settings").innerText()).includes("Активна Gemini"),
+  );
+  await one(modelForm + " [name=provider]").selectOption("openai");
+  await one(modelForm + " [name=key]").fill("browser-test-invalid-key");
+  await click(modelForm + " .primary");
+  await visible('#model-feedback:has-text("Провайдер не принял ключ")');
+  assert.ok(
+    (await one("#model-settings").innerText()).includes("Активна Gemini"),
+  );
   await one("[name=theme]").selectOption("dark");
   await one("[name=name]").fill("Искра");
   await click("#settings .primary");
@@ -556,6 +587,7 @@ try {
   await act("menu");
   await act("page:settings");
   await visible("#settings");
+  await visible("#model-connect");
   await snapshot("phone-settings");
   await act("logout");
   await visible("#login");
@@ -566,6 +598,7 @@ try {
     "Edge web flow passed: card photos, folders, categories, note checklists, tasks, calendar, charts, accounts, transfers, payments, service reminders, login, search, privacy, settings, chat, history, logout, desktop and mobile",
   );
 } finally {
+  globalThis.fetch = originalFetch;
   await browser.close();
   server.close();
 }

@@ -44,6 +44,9 @@ export class Local implements Store {
           "utf8",
         ),
       );
+    this.db.exec(
+      readFileSync(new URL("../migrations/0008.sql", import.meta.url), "utf8"),
+    );
   }
   async batch(list: Statement[]) {
     this.db.exec("BEGIN IMMEDIATE");

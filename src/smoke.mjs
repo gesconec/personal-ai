@@ -28,6 +28,11 @@ try {
       .replaceAll(";", ";\n"),
   );
   await db.exec(readFileSync("migrations/0007.sql", "utf8"));
+  await db.exec(
+    readFileSync("migrations/0008.sql", "utf8")
+      .replaceAll("\n", " ")
+      .replaceAll(";", ";\n"),
+  );
   const call = async (path, payload) => {
     const r = await worker.fetch(
       new Request("http://localhost/v1/" + path, {
@@ -40,6 +45,175 @@ try {
     assert.equal(r.status, 200);
     return r.json();
   };
+  const configured = {
+    ...env,
+    DEEPSEEK_MODEL: "deepseek-flash",
+    DEEPSEEK_API_KEY: "synthetic-server-key",
+    MODEL_SETTINGS_SECRET: randomBytes(32).toString("hex"),
+  };
+  const callModelWorker = async (route, body, authorized = true) => {
+    const response = await worker.fetch(
+      new Request("http://localhost/v1/life/" + route, {
+        method: "POST",
+        headers: authorized ? { authorization: "Bearer " + key } : {},
+        body: JSON.stringify(body),
+      }),
+      configured,
+    );
+    return { status: response.status, payload: await response.json() };
+  };
+  const originalFetch = globalThis.fetch;
+  const calledModels = [];
+  globalThis.fetch = async (url, init) => {
+    const host = new URL(String(url)).hostname;
+    const sent = JSON.parse(init.body);
+    calledModels.push(host);
+    assert.equal(init.redirect, "manual");
+    if (host === "generativelanguage.googleapis.com") {
+      const probe = sent.contents[0].parts[0].text.includes('"check"');
+      assert.equal(init.headers["x-goog-api-key"], "synthetic-gemini-key");
+      assert.equal(sent.generationConfig.responseMimeType, "application/json");
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify(
+                    probe ? { ok: true } : { answer: "Ответ Gemini", ids: [] },
+                  ),
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    if (host === "api.openai.com") {
+      if (init.headers.authorization === "Bearer bad-synthetic-key")
+        return new Response(null, { status: 401 });
+      assert.equal(init.headers.authorization, "Bearer synthetic-openai-key");
+      assert.equal(sent.store, false);
+      assert.equal(sent.reasoning_effort, "none");
+      return Response.json({
+        choices: [{ message: { content: '{"ok":true}' } }],
+      });
+    }
+    assert.equal(host, "api.deepseek.com");
+    assert.equal(init.headers.authorization, "Bearer synthetic-deepseek-key");
+    return Response.json({
+      choices: [{ message: { content: '{"ok":true}' } }],
+    });
+  };
+  try {
+    assert.equal(
+      (await callModelWorker("model", { action: "status" }, false)).status,
+      401,
+    );
+    assert.equal(
+      (await callModelWorker("model", { action: "status" })).payload.active
+        .source,
+      "server",
+    );
+    const { payload: gemini } = await callModelWorker("model", {
+      action: "connect",
+      provider: "gemini",
+      key: "synthetic-gemini-key",
+    });
+    assert.equal(gemini.active.provider, "gemini");
+    assert.doesNotMatch(JSON.stringify(gemini), /synthetic-gemini-key|sealed/);
+    const saved = await db
+      .prepare("SELECT profiles FROM assistant_model_settings WHERE id=1")
+      .first();
+    assert.doesNotMatch(saved.profiles, /synthetic-gemini-key/);
+    const thread = crypto.randomUUID();
+    const { payload: reply } = await callModelWorker("talk", {
+      query: "Привет",
+      key: crypto.randomUUID(),
+      thread,
+    });
+    const { payload: versions } = await callModelWorker("versions", {
+      id: reply.id,
+    });
+    assert.equal(versions[0].body, "Ответ Gemini");
+    const telegramSecret = randomBytes(24).toString("hex");
+    const webhook = await worker.fetch(
+      new Request("http://localhost/v1/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": telegramSecret },
+        body: JSON.stringify({
+          update_id: 42,
+          message: {
+            message_id: 42,
+            from: { id: 4242, is_bot: false },
+            chat: { id: 4242, type: "private" },
+            text: "გამარჯობა",
+          },
+        }),
+      }),
+      {
+        ...configured,
+        TELEGRAM_OWNER_ID: "4242",
+        TELEGRAM_WEBHOOK_SECRET: telegramSecret,
+      },
+    );
+    assert.match((await webhook.json()).text, /Ответ Gemini/);
+    const { payload: rejected } = await callModelWorker("model", {
+      action: "connect",
+      provider: "openai",
+      key: "bad-synthetic-key",
+    });
+    assert.equal(rejected.error, "access");
+    assert.equal(rejected.active.provider, "gemini");
+    const { payload: openai } = await callModelWorker("model", {
+      action: "connect",
+      provider: "openai",
+      key: "synthetic-openai-key",
+    });
+    assert.equal(openai.active.model, "gpt-6.1-terra");
+    const { payload: deepseek } = await callModelWorker("model", {
+      action: "connect",
+      provider: "deepseek",
+      key: "synthetic-deepseek-key",
+    });
+    assert.equal(deepseek.active.source, "saved");
+    assert.equal(
+      (
+        await callModelWorker("model", {
+          action: "connect",
+          provider: "gemini",
+        })
+      ).payload.active.provider,
+      "gemini",
+    );
+    assert.equal(
+      (await callModelWorker("model", { action: "forget", provider: "gemini" }))
+        .payload.error,
+      "active",
+    );
+    assert.equal(
+      (await callModelWorker("model", { action: "default" })).payload.active
+        .source,
+      "server",
+    );
+    assert.equal(
+      (
+        await callModelWorker("model", { action: "forget", provider: "gemini" })
+      ).payload.providers.find((item) => item.provider === "gemini").savedModel,
+      null,
+    );
+    assert.deepEqual(calledModels, [
+      "generativelanguage.googleapis.com",
+      "generativelanguage.googleapis.com",
+      "generativelanguage.googleapis.com",
+      "api.openai.com",
+      "api.openai.com",
+      "api.deepseek.com",
+      "generativelanguage.googleapis.com",
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
   const input = { key: "smoke", body: "!Город: Орёл" };
   const { id } = await call("messages", input);
   assert.equal((await call("messages", input)).id, id);

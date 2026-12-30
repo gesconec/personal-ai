@@ -1022,6 +1022,121 @@ function check(label, name, on) {
     "</label>"
   );
 }
+const modelNames = { deepseek: "DeepSeek", gemini: "Gemini", openai: "OpenAI" };
+const modelErrors = {
+  access: "Провайдер не принял ключ или не дал доступ к модели.",
+  model: "Проверьте идентификатор модели и её доступность для вашего ключа.",
+  quota: "Провайдер ограничил запрос. Проверьте лимит или баланс аккаунта.",
+  reply: "Модель не вернула ожидаемый ответ. Проверьте идентификатор модели.",
+  unavailable: "Провайдер временно недоступен. Попробуйте ещё раз.",
+  key: "Вставьте API-ключ выбранного провайдера.",
+  storage:
+    "Сохранённый ключ недоступен. Если вы видите поле для ключа, введите его заново.",
+  server: "Подключение к серверному DeepSeek отсутствует.",
+  active: "Сначала переключитесь на другую модель.",
+  changed: "Подключение изменилось в другой вкладке. Попробуйте ещё раз.",
+};
+function showModel(
+  panel,
+  status,
+  selected = status.active?.provider || "deepseek",
+  notice = "",
+) {
+  if (!panel.isConnected) return;
+  const active = status.active;
+  panel.innerHTML =
+    "<h2>Модель ассистента</h2>" +
+    '<p class="soft">' +
+    (active
+      ? "Активна " +
+        esc(modelNames[active.provider]) +
+        " · " +
+        esc(active.model) +
+        (active.source === "server" ? " (серверное подключение)" : "")
+      : "Модель не подключена") +
+    "</p>" +
+    (status.available
+      ? '<form id="model-connect" class="stack" autocomplete="off"><div class="two"><label>Провайдер<select name="provider">' +
+        options(
+          status.providers.map((item) => [
+            item.provider,
+            modelNames[item.provider],
+          ]),
+          selected,
+        ) +
+        "</select></label>" +
+        field(
+          "Модель",
+          "model",
+          "",
+          "text",
+          'maxlength="100" autocapitalize="off" spellcheck="false"',
+        ) +
+        "</div>" +
+        field(
+          "API-ключ",
+          "key",
+          "",
+          "password",
+          'autocomplete="new-password" maxlength="512" autocapitalize="off" spellcheck="false"',
+        ) +
+        '<small id="model-key-help"></small><button type="submit" class="primary">Проверить и подключить</button></form>' +
+        '<p class="explain">Выбранная модель отвечает на сайте и в Telegram. В запрос к ней могут входить выбранные записи памяти. Ключ хранится в зашифрованном виде.</p>'
+      : '<p class="explain">Хранилище ключей пока недоступно.</p>') +
+    '<div class="flex wrap">' +
+    (status.server && active?.source !== "server"
+      ? btn("modelDefault", "Вернуть серверный DeepSeek", "rotate-ccw", "link")
+      : "") +
+    (status.available
+      ? btn("modelForget", "Удалить сохранённый ключ", "trash-2", "link")
+      : "") +
+    '</div><div id="model-feedback" class="' +
+    (status.error ? "err" : "soft") +
+    '" role="status">' +
+    esc(modelErrors[status.error] || notice) +
+    "</div>";
+  const form = panel.querySelector("#model-connect");
+  if (!form) return;
+  const refresh = () => {
+    const provider = form.elements.provider.value;
+    const profile = status.providers.find((item) => item.provider === provider);
+    const saved = !!profile.savedModel;
+    form.elements.key.value = "";
+    form.elements.model.value = profile.savedModel || profile.preferredModel;
+    form.elements.key.required = !saved;
+    panel.querySelector("#model-key-help").textContent = saved
+      ? "Ключ сохранён. Оставьте поле пустым, чтобы использовать его снова."
+      : "Вставьте ключ из кабинета выбранного провайдера.";
+    panel.querySelector('[data-act="modelForget"]').hidden =
+      !saved || (active?.provider === provider && active.source === "saved");
+  };
+  form.elements.provider.addEventListener("change", refresh);
+  refresh();
+}
+async function loadModel(panel) {
+  try {
+    const status = await api("model", { action: "status" });
+    showModel(panel, status);
+  } catch (e) {
+    if (panel.isConnected) panel.querySelector("p").textContent = e.message;
+  }
+}
+async function changeModel(panel, request, notice) {
+  if (!panel || panel.inert) return;
+  panel.inert = true;
+  try {
+    const status = await api("model", request);
+    showModel(panel, status, request.provider, notice);
+  } catch (e) {
+    const feedback = panel.querySelector("#model-feedback");
+    if (feedback) {
+      feedback.className = "err";
+      feedback.textContent = e.message;
+    }
+  } finally {
+    panel.inert = false;
+  }
+}
 function settings() {
   return (
     heading("Настройки") +
@@ -1073,7 +1188,7 @@ function settings() {
     "</select></label>" +
     '</div><label>Стиль и подробность ответов<textarea name="style" maxlength="600" rows="3">' +
     esc(pref.style) +
-    '</textarea></label><p class="explain">Вопросы и выбранные источники передаются DeepSeek. Личные записи исключены из поиска ИИ. Тестовый стенд предназначен для вымышленных данных.</p><div class="err"></div><button class="primary">Сохранить</button></div></form><div class="section flex wrap">' +
+    '</textarea></label><div class="err"></div><button class="primary">Сохранить</button></div></form><section id="model-settings" class="card stack section"><h2>Модель ассистента</h2><p class="soft" role="status">Загружаю подключение…</p></section><div class="section flex wrap">' +
     btn("export", "Скачать записи", "download", "link") +
     btn("logout", "Выйти", "log-out", "danger") +
     "</div>"
@@ -1133,6 +1248,7 @@ function render() {
     body +
     "</div></div></main>";
   if (page === "chat") window.scrollTo(0, document.body.scrollHeight);
+  if (page === "settings") void loadModel($("#model-settings"));
 }
 function popup(label, content) {
   modal.scrollTop = 0;
@@ -1709,6 +1825,22 @@ function found() {
 }
 async function act(action) {
   const [op, key] = action.split(":");
+  if (op === "modelDefault")
+    return changeModel(
+      $("#model-settings"),
+      { action: "default" },
+      "Серверный DeepSeek подключён.",
+    );
+  if (op === "modelForget") {
+    const provider = $("#model-connect")?.elements.provider.value;
+    if (provider)
+      return changeModel(
+        $("#model-settings"),
+        { action: "forget", provider },
+        "Сохранённый ключ удалён.",
+      );
+    return;
+  }
   const r =
     rows.find((row) => row.id === key) || extra.find((row) => row.id === key);
   switch (op) {
@@ -2133,6 +2265,19 @@ async function submit(form) {
   if (form.id === "settings") {
     await preferences({ ...pref, ...data });
     return notify("Настройки сохранены");
+  }
+  if (form.id === "model-connect") {
+    form.elements.key.value = "";
+    return changeModel(
+      $("#model-settings"),
+      {
+        action: "connect",
+        provider: data.provider,
+        model: data.model.trim() || undefined,
+        key: data.key.trim() || undefined,
+      },
+      "Модель подключена.",
+    );
   }
   if (form.id === "talk") {
     const query = data.query.trim();
