@@ -8,7 +8,7 @@ export class DependencyError extends Error {
 export const publicFreshness =
   /(?:^|[^\p{L}])(?:последние новости|свежие новости|новости|погода|курс валют|курс\s+\p{L}+|текущая цена|кто сейчас (?:президент|премьер)|найди в (?:сети|интернете)|поищи в (?:сети|интернете)|проверь в интернете)(?!\p{L})|\b(?:latest news|weather forecast|exchange rate|current price|search the web|look up online)\b|(?:სიახლე|ამინდი|ვალუტის კურსი|ინტერნეტში მოძებნე)/iu;
 export function personalWebText(query: string) {
-  return /(?:^|[^\p{L}])(?:мо[йяёеихю]|моего|моей|меня|у нас|наш[аеиу]?|my|mine|our|ჩემი|ჩვენი)(?!\p{L})|\b[^\s@]+@[^\s@]+\.[^\s@]+\b|\+?\d[\d ()-]{7,}\d/iu.test(
+  return /(?:^|[^\p{L}])(?:мо[йяёеихю]|моего|моей|моих|моим|моими|моему|моём|моем|меня|у нас|наш[аеиу]?|my|mine|our|ჩემი|ჩემს|ჩვენი)(?!\p{L})|\b[^\s@]+@[^\s@]+\.[^\s@]+\b|\+?\d[\d ()-]{7,}\d/iu.test(
     query,
   );
 }

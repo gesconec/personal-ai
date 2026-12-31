@@ -108,6 +108,13 @@ const cashflow =
 
 export function asksFinance(query: string) {
   if (
+    bankIn(query) &&
+    /сколько (?:у меня |осталось |денег )?(?:на|в)|остаток|баланс|balance|ნაშთ/iu.test(
+      query,
+    )
+  )
+    return true;
+  if (
     /^(?:что такое|объясни (?:термин|понятие)|what is (?:a |an )?|define\b|რა არის )/iu.test(
       query,
     )
@@ -137,8 +144,51 @@ export type FinancePlanner = (input: {
   history: { kind: string; body: string }[];
 }) => Promise<FinanceActionDraft[] | null>;
 
+const banks = [
+  [
+    "BOG",
+    /(?:^|[^\p{L}\p{N}])(?:бог|bog|б[. ]о[. ]г|bank of georgia|банк грузии|საქართველოს ბანკი|ბოგ)(?![\p{L}\p{N}])/iu,
+  ],
+  ["TBC", /(?:^|[^\p{L}\p{N}])(?:тбс|тбц|tbc|თიბისი)(?![\p{L}\p{N}])/iu],
+] as const;
+export const bankIn = (text: string) =>
+  banks.find(([, pattern]) => pattern.test(text))?.[0];
+export const mentionsMoney = (text: string) =>
+  spokenAmount.test(text) ||
+  /(?:\d\s*(?:лари|ლარი?|gel|доллар\p{L}*|рубл\p{L}*|евро|usd|eur|rub|₾|[$€₽])|[₾$€₽]\s*\d)|(?:^|\s)(?:сч[её]т[аеу]?|наличн\p{L}*|wallet)(?!\p{L})/iu.test(
+    text,
+  ) ||
+  (!!bankIn(text) && /\d/u.test(text));
+const expenseVerb =
+  /спиш|списа[тл]|вычти|отними|минус|убери|сними|потратил|оплатил|купил|заплатил|отдал|снял|spent|paid|bought|withdraw|deduct|დავხარჯ|გადავიხად|ჩამოაჭერი|(?:^|\s)[−-]\s*\d/iu;
+const depositVerb =
+  /пополни|закинь|закинул|зачисл|прибав|плюс|поступил[ои]|пришло|внеси|внести|положи|добав|შეიტან|დაამატე|\b(?:add|deposit)\b|(?:^|\s)\+\s*\d/iu;
+const spokenAmount =
+  /(?:^|\s)(?:один|одну|дв[ае]|три|четыре|пять|шесть|семь|восемь|девять|десять|сто|тысяч\p{L}*|\p{L}+(?:надцать|дцать|десят|сот|ста))\s+(?:лари|доллар\p{L}*|евро)(?!\p{L})/iu;
+
 export function financeActionRequest(query: string) {
-  if (/[?？]\s*$/.test(query)) return false;
+  if (
+    /[?？]/u.test(query) ||
+    /(?:^|[^\p{L}])(?:если|предположим|возможно|гипотетически|не надо|не нужно|не стоит|не хочу|what if|do not|don't|არ მინდა)(?!\p{L})/iu.test(
+      query,
+    ) ||
+    /^(?:если|как |можно ли|помнишь|вспомни|ты (?:уже )?(?:записал|добавил)|напомни (?:мне )?(?:как|когда|сколько)|if |did |do you |can i )/iu.test(
+      query,
+    ) ||
+    /(?:^|\s)(?:не|никогда не)\s+(?:нужно\s+|надо\s+)?(?:добав\p{L}*|попол\p{L}*|закин\p{L}*|зачисл\p{L}*|спи[шс]\p{L}*|выч\p{L}*|сним\p{L}*|прибав\p{L}*|запи\p{L}*)/iu.test(
+      query,
+    )
+  )
+    return false;
+  const spoken = spokenAmount.test(query);
+  if (
+    !spoken &&
+    !mentionsMoney(query) &&
+    /\d+\s*(?:посыл\p{L}*|письм\p{L}*|сообщени\p{L}*|документ\p{L}*|заказ\p{L}*|шт\p{L}*|лет|год\p{L}*|минут\p{L}*|час\p{L}*|секунд\p{L}*|км|кг|килограмм\p{L}*|emails?|packages?|minutes?|hours?)(?!\p{L})/iu.test(
+      query,
+    )
+  )
+    return false;
   if (
     /^(?:сколько|како[йея]|почему|зачем|когда|где|что|how|what|why|when|where|რა|რამდენი|რატომ)/iu.test(
       query,
@@ -146,28 +196,31 @@ export function financeActionRequest(query: string) {
   )
     return false;
   if (
-    /(?:^|[^\p{L}])(?:не\s+(?:добавляй|добавь|вноси|внеси|записывай|запиши|сохраняй)|(?:don't|do not)\s+(?:add|record|save)|არ\s+(?:დაამატო|ჩაწერო))(?!\p{L})/iu.test(
+    /(?:^|[^\p{L}])(?:не\s+(?:добавляй|добавь|вноси|внеси|записывай|запиши|сохраняй|списывай|спиши|зачисляй|пополняй|закидывай|потратил|получил|пополнил|оплатил)|(?:don't|do not)\s+(?:add|record|save|deposit|deduct)|არ\s+(?:დაამატო|ჩაწერო)|допустим|например|если бы|представь|гипотетически|suppose|imagine|დავუშვათ)(?!\p{L})/iu.test(
       query,
     )
   )
     return false;
   return (
-    /(?:добав|внес|запиш|записал|начисл|получил|заработал|потратил|оплатил|купил|заплатил|отдал|положил|снял|вернул|\badd\b|\bspent\b|\bspend\b|\bpaid\b|\bpay\b|\bbought\b|\bbuy\b|\bearned\b|\breceived\b|\bdeposit\b|დამატ|დავხარჯ|გადავიხად|მივიღ)/iu.test(
-      query,
-    ) &&
-    /\d/.test(
-      query
-        .replace(/\b\d{4}-\d{2}-\d{2}\b|(?<!\d)\d{1,2}:\d{2}(?::\d{2})?/g, "")
-        .replace(
-          /(?:через|\bin)\s+\d+\s*(?:сек\p{L}*|мин\p{L}*|час\p{L}*|seconds?|minutes?|hours?)/giu,
-          "",
-        ),
-    )
+    (((mentionsMoney(query) || spoken) &&
+      (depositVerb.test(query) || expenseVerb.test(query))) ||
+      /(?:добав|внес|запиш|записал|начисл|получил|заработал|потратил|оплатил|купил|заплатил|отдал|положил|снял|вернул|\badd\b|\bspent\b|\bspend\b|\bpaid\b|\bpay\b|\bbought\b|\bbuy\b|\bearned\b|\breceived\b|\bdeposit\b|დამატ|დავხარჯ|გადავიხად|მივიღ)/iu.test(
+        query,
+      )) &&
+    (spoken ||
+      /\d/.test(
+        query
+          .replace(/\b\d{4}-\d{2}-\d{2}\b|(?<!\d)\d{1,2}:\d{2}(?::\d{2})?/g, "")
+          .replace(
+            /(?:через|\bin)\s+\d+\s*(?:сек\p{L}*|мин\p{L}*|час\p{L}*|seconds?|minutes?|hours?)/giu,
+            "",
+          ),
+      ))
   );
 }
 
 const currencyWords: [RegExp, string][] = [
-  [/лари|ლარი|\bGEL\b|₾/iu, "GEL"],
+  [/лари|ლარი?|(?<!\p{L})GEL\b|₾/iu, "GEL"],
   [/доллар|\bUSD\b|\$/iu, "USD"],
   [/рубл|\bRUB\b|₽/iu, "RUB"],
   [/евро|\bEUR\b|€/iu, "EUR"],
@@ -185,6 +238,18 @@ const mentions = (text: string, name: string) =>
     "iu",
   ).test(text);
 
+type Account = { name: string; currency: string };
+export function accountOptions<T extends Account>(accounts: T[], name: string) {
+  const norm = (s: string) => s.normalize("NFKC").trim().toLowerCase();
+  const bank = bankIn(name);
+  if (
+    bank &&
+    banks.some(([key, re]) => key === bank && !name.replace(re, "").trim())
+  )
+    return accounts.filter((a) => bankIn(a.name) === bank);
+  return accounts.filter((a) => norm(a.name) === norm(name));
+}
+
 function parseFinanceSegment(
   text: string,
   accounts: { name: string; currency: string }[],
@@ -192,26 +257,31 @@ function parseFinanceSegment(
   today: string,
   carry: { direction: "in" | "out"; currency: string | null } | null,
 ): FinanceActionDraft | null {
-  const amountText = text.match(/\d+(?:[.,]\d{1,2})?/)?.[0];
+  const amountText = text
+    .replace(/\b\d{4}-\d\d-\d\d\b/gu, "")
+    .match(/\d+(?:[.,]\d{1,2})?/)?.[0];
   const amount = amountText ? Number(amountText.replace(",", ".")) : null;
   if (amount == null) return null;
   const currencyHit = currencyWords.find(([re]) => re.test(text));
   const currencyText = currencyHit ? text.match(currencyHit[0])?.[0] : null;
   const direction =
-    /расход|потратил|оплатил|купил|заплатил|отдал|снял|spent|paid|bought|withdraw|დავხარჯ|გადავიხად/iu.test(
-      text,
-    )
+    expenseVerb.test(text) || /расход/iu.test(text)
       ? "out"
-      : (carry?.direction ?? "in");
+      : depositVerb.test(text)
+        ? "in"
+        : (carry?.direction ?? "in");
   const knownAccount =
     accounts
       .filter((a) => mentions(text, a.name.normalize("NFKC")))
       .sort((a, b) => b.name.length - a.name.length)[0] ?? null;
-  let accountName = knownAccount?.name ?? null;
+  let accountName = knownAccount?.name ?? bankIn(text) ?? null;
   if (!accountName) {
     const candidate =
       text.match(/(?:раздел|счёт|счет|account)\s+([\p{L}\p{N}_-]+)/iu)?.[1] ??
-      text.match(/(?:на|to)\s+([A-Z][\p{L}\p{N}_-]*)/u)?.[1] ??
+      text.match(/(?:на|в|to|into)\s+([A-Z][\p{L}\p{N}_-]*)/u)?.[1] ??
+      (direction === "in"
+        ? text.match(/(?:^|\s)(?:в|на|to|into)\s+([\p{L}_-]+)[.!]?$/iu)?.[1]
+        : null) ??
       null;
     const isCategory =
       candidate &&
@@ -222,8 +292,7 @@ function parseFinanceSegment(
       );
     if (candidate && !isCategory) accountName = candidate;
   }
-  const currency =
-    currencyHit?.[1] ?? carry?.currency ?? knownAccount?.currency ?? null;
+  const currency = currencyHit?.[1] ?? carry?.currency ?? null;
   const labels = direction === "in" ? categories.in : categories.out;
   const category =
     labels
@@ -239,9 +308,13 @@ function parseFinanceSegment(
     date = day.toISOString().slice(0, 10);
   }
   const verb = text.match(
-    /(?:добавь|добавить|внеси|внести|запиши|записать|начисли|получил|заработал|потратил|оплатил|купил|заплатил|отдал|положил|снял|вернул|\badd\b|\bspent\b|\bpaid\b|\bbought\b|\bearned\b|\breceived\b|დამატე|დავხარჯე|გადავიხადე|მივიღე)/iu,
+    /(?:добавь|добавить|закинь|закинул|спиши|вычти|прибавь|зачисли|пополни(?:ть|л)?|внеси|внести|запиши|записать|начисли|получил|заработал|потратил|оплатил|купил|заплатил|отдал|положил|снял|вернул|\badd\b|\bspent\b|\bpaid\b|\bbought\b|\bearned\b|\breceived\b|დაამატე|დამატე|დავხარჯე|გადავიხადე|მივიღე)/iu,
   )?.[0];
   let note = text;
+  if (accountName && bankIn(accountName)) {
+    for (const [name, re] of banks)
+      if (name === bankIn(accountName)) note = note.replace(re, " ");
+  }
   for (const part of [
     amountText,
     currencyText,
@@ -259,7 +332,7 @@ function parseFinanceSegment(
   note =
     note
       .replace(
-        /(?:^|\s)(?:на|в|раздел|счёт|счет|to|from|on|for|into)(?=\s|$)/giu,
+        /(?:^|\s)(?:на|в|с|из|раздел|счёт|счет|to|from|on|for|into)(?=\s|$)/giu,
         " ",
       )
       .replace(/\s{2,}/g, " ")
@@ -286,10 +359,35 @@ export async function interpretFinanceActions(
   planner?: FinancePlanner,
   history: { kind: string; body: string }[] = [],
 ): Promise<FinanceActionDraft[]> {
-  const text = query.normalize("NFKC");
+  const text = query.normalize("NFKC").replace(/(?<=\d) (?=\d{3}(?!\d))/gu, "");
   const today = new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(
     now,
   );
+  const bank = bankIn(text);
+  const amounts =
+    text.replace(/\b\d{4}-\d\d-\d\d\b/gu, "").match(/\d+(?:[.,]\d+)?/gu) ?? [];
+  if (
+    bank &&
+    amounts.length === 1 &&
+    (depositVerb.test(text) ||
+      expenseVerb.test(text) ||
+      /внеси|запиши|получил|начисли|заработал|received|earned|მივიღ/iu.test(
+        text,
+      )) &&
+    !/позавчера|завтра|(?:прошл|назад)|tomorrow|ხვალ/iu.test(text)
+  ) {
+    const single = parseFinanceSegment(text, accounts, categories, today, null);
+    if (
+      !single ||
+      /[.,]\d{3}/u.test(amounts[0]) ||
+      banks.filter(([, re]) => re.test(text)).length > 1 ||
+      accounts.some((a) => mentions(text, a.name) && bankIn(a.name) !== bank) ||
+      /переведи|перевод|переброс|transfer|გადარიცხ/iu.test(text) ||
+      currencyWords.filter(([re]) => re.test(text)).length > 1
+    )
+      return [];
+    return [single];
+  }
   if (planner) {
     try {
       const ops = await planner({
@@ -305,14 +403,35 @@ export async function interpretFinanceActions(
           .map((op) => financeActionDraft.safeParse(op))
           .filter((r) => r.success)
           .map((r) => r.data);
-        if (valid.length) return valid;
+        if (valid.length === ops.length) {
+          if (bank && valid.length === 1) {
+            const named = accounts.find(
+              (a) => mentions(text, a.name) && bankIn(a.name) === bank,
+            );
+            valid[0].account = named?.name ?? bank;
+            const explicitCurrency = currencyWords.find(([re]) =>
+              re.test(text),
+            )?.[1];
+            if (explicitCurrency) valid[0].currency = explicitCurrency;
+            if (expenseVerb.test(text) || /расход/iu.test(text))
+              valid[0].direction = "out";
+            else if (depositVerb.test(text)) valid[0].direction = "in";
+          }
+          if (
+            bank &&
+            !valid.some((op) => op.account && bankIn(op.account) === bank)
+          )
+            return [];
+          return valid;
+        }
       }
     } catch {
       // Local parsing remains available without the model.
     }
   }
+  if (spokenAmount.test(text)) return [];
   const segments = text
-    .split(/\s+(?:и|and|плюс|plus)\s+|\s*[,;]\s*/iu)
+    .split(/\s+(?:и|and|плюс|plus)\s+|\s*(?:;|,(?!\d))\s*/iu)
     .filter((s) => /\d/.test(s));
   if (segments.length <= 1) {
     const single = parseFinanceSegment(text, accounts, categories, today, null);

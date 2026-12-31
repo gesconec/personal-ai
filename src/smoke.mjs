@@ -583,9 +583,50 @@ try {
   await call("life/book", {
     key: crypto.randomUUID(),
     version: after.bookVersion,
-    value: { ...after.book, assistantAccess: true },
+    value: {
+      ...after.book,
+      assistantAccess: true,
+      openings: [
+        ...after.book.openings,
+        { name: "BOG", currency: "GEL", opening: 10000 },
+      ],
+    },
   });
   assert.match(await askFinances(), /расходы 12\.34/);
+  const botSecret = randomBytes(24).toString("hex");
+  const fromTelegram = async () =>
+    (
+      await worker.fetch(
+        new Request("http://localhost/v1/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": botSecret },
+          body: JSON.stringify({
+            update_id: 500,
+            message: {
+              message_id: 500,
+              from: { id: 4242, is_bot: false },
+              chat: { id: 4242, type: "private" },
+              text: "добавь 15 лари в бог",
+            },
+          }),
+        }),
+        {
+          ...env,
+          TELEGRAM_OWNER_ID: "4242",
+          TELEGRAM_WEBHOOK_SECRET: botSecret,
+        },
+      )
+    ).json();
+  assert.match((await fromTelegram()).text, /115\.00 GEL/u);
+  assert.deepEqual(await fromTelegram(), { ok: true });
+  const onSite = await call("life/list", {
+    section: "finance",
+    filter: { wallet: "BOG" },
+  });
+  assert.equal(onSite.items.length, 1);
+  assert.equal(onSite.items[0].meta.minor, 1500);
+  assert.equal(onSite.balances.find((b) => b.name === "BOG").balance, 11500);
+  await call("life/delete", { id: onSite.items[0].id });
   const added = await call("life/talk", {
     key: crypto.randomUUID(),
     thread: crypto.randomUUID(),

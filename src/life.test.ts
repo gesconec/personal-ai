@@ -428,6 +428,152 @@ test("finance actions record income and expenses from chat and keep dialogue con
   assert.ok(last.history.some((h) => h.kind === "assistant"));
 });
 
+test("BOG aliases post exactly once, confirm the site's balance and never become memories", async () => {
+  let planned = 0;
+  const m = new Memory(
+    new Local(),
+    {
+      planFinance: async () => {
+        planned++;
+        return [
+          {
+            amount: 15,
+            account: null,
+            currency: "GEL",
+            category: null,
+            direction: "in",
+            note: "Проверка",
+            date: null,
+          },
+        ];
+      },
+    },
+    () => Date.UTC(2026, 11, 31, 21),
+  );
+  const { post } = client(m);
+  const { book } = await post("life/garage");
+  await post("life/book", {
+    key: id(),
+    version: null,
+    value: {
+      ...book,
+      assistantAccess: true,
+      openings: [
+        { name: "BOG", currency: "GEL", opening: 10000 },
+        { name: "BOG", currency: "USD", opening: 300 },
+        { name: "Касса", currency: "GEL", opening: 900 },
+      ],
+    },
+  });
+  const thread = id();
+  const ask = async (query: string, key = id()) => {
+    const answer = await post("life/talk", { query, thread, key });
+    return (await post("life/versions", { id: answer.id }))[0].body;
+  };
+  const report = () =>
+    post("life/list", { section: "finance", filter: { wallet: "BOG" } });
+  const key = id();
+  for (let i = 0; i < 2; i++)
+    assert.match(await ask("добавь 15 лари в бог", key), /115\.00 GEL/u);
+  assert.equal((await report()).items.length, 1);
+  assert.equal((await report()).items[0].meta.date, "2027-01-01");
+  assert.match(await ask("Сколько у меня на бог?"), /115\.00 GEL/u);
+  assert.match(await ask("Закинь 15,50 лари на БОГ"), /130\.50 GEL/u);
+  assert.match(await ask("Спиши 5 лари с Bank of Georgia"), /125\.50 GEL/u);
+  assert.match(await ask("დაამატე 2 ლარი BOG-ზე"), /127\.50 GEL/u);
+  assert.match(await ask("Add 3 GEL to BOG"), /130\.50 GEL/u);
+  assert.match(await ask("пополни бог на 10"), /Уточните счёт/u);
+  assert.match(await ask("добавь 3 евро в бог"), /нет указанной валюты/u);
+  assert.match(await ask("добавь 2 лари на тбс"), /не найден/u);
+  for (const q of [
+    "Не закидывай 8 лари на бог",
+    "Ты добавил 12 лари на BOG?",
+    "Если добавить 100 лари в бог",
+    "Запомни, что я получил 9 лари на бог",
+    "15 лари в бог",
+    "добавь 15 лари с BOG на TBC",
+  ])
+    await ask(q);
+  assert.equal(planned, 0);
+  assert.match(await ask("Закинь пятнадцать лари на бог"), /145\.50 GEL/u);
+  assert.equal(planned, 1);
+  const result = await report();
+  assert.equal(result.items.length, 6);
+  assert.deepEqual(
+    result.balances.map((b: { balance: number }) => b.balance),
+    [14550, 300, 900],
+  );
+  assert.equal(
+    (await post("life/list", { section: "memory" })).items.length,
+    0,
+  );
+});
+
+test("a conversation after finances remembers explicit facts and events outside recent history", async () => {
+  let now = Date.UTC(2026, 0, 15, 12);
+  let last: Parameters<Dialogue>[0] | undefined;
+  const m = new Memory(
+    new Local(),
+    {
+      respond: async (input) => {
+        last = input;
+        return { answer: "ОК", ids: [] };
+      },
+    },
+    () => now,
+  );
+  const { post } = client(m);
+  const { book } = await post("life/garage");
+  await post("life/book", {
+    key: id(),
+    version: null,
+    value: {
+      ...book,
+      assistantAccess: true,
+      openings: [{ name: "BOG", currency: "GEL", opening: 0 }],
+    },
+  });
+  const thread = id();
+  const ask = async (query: string, t = thread) => {
+    const answer = await post("life/talk", { query, thread: t, key: id() });
+    return (await post("life/versions", { id: answer.id }))[0];
+  };
+  await ask("добавь 15 лари в бог");
+  await ask("Я люблю чай с мятой.");
+  assert.doesNotMatch(JSON.stringify(last?.history), /лари|BOG/u);
+  const saved = await ask("Запомни, что печать лежит в синем ящике.");
+  assert.match(saved.body, /Запомнил/u);
+  assert.deepEqual(saved.meta.refs, [saved.meta.parent]);
+  await ask("Вчера забрал посылку в магазине Ромашка.");
+  await ask("Я получил 2 письма от типографии.");
+  await ask("Не запоминай, что я люблю вишню.");
+  await ask("Представь, что я люблю ромашку.");
+  for (let i = 0; i < 8; i++) await ask("Привет");
+  assert.equal(
+    (await post("life/list", { section: "finance" })).items.length,
+    1,
+  );
+  assert.equal(
+    (await post("life/list", { section: "memory" })).items.length,
+    4,
+  );
+  while (await m.work()) {}
+  now = Date.UTC(2026, 3, 15, 12);
+  await ask("Что я говорил три месяца назад?", id());
+  assert.equal(last?.history.length, 0);
+  assert.ok(last?.evidence.some((e) => e.id === saved.meta.parent));
+  assert.doesNotMatch(JSON.stringify(last?.evidence), /лари|BOG|вишню/u);
+  now = Date.UTC(2027, 0, 15, 12);
+  await ask("Где я забрал посылку?", id());
+  assert.match(JSON.stringify(last?.evidence), /Ромашка/u);
+  assert.ok(last?.localOnly);
+  await ask("Где лежит моя печать?", id());
+  assert.ok(last?.evidence.some((e) => e.id === saved.meta.parent));
+  await post("life/delete", { id: saved.meta.parent });
+  await ask("Где лежит моя печать?", id());
+  assert.ok(!last?.evidence.some((e) => e.id === saved.meta.parent));
+});
+
 test("a single message can record several finance operations to different accounts", async () => {
   const memory = new Memory(new Local(), {}, () => Date.UTC(2026, 11, 5, 10));
   const { post } = client(memory);

@@ -8,7 +8,14 @@ import {
   personalWebText,
   briefSocial,
 } from "./assistant-runtime.js";
-import { memoryProfile, namedProject, projectLabel } from "./memory-profile.js";
+import {
+  memoryProfile,
+  namedProject,
+  projectLabel,
+  recallRequest,
+  recalledMonth,
+  rememberRequest,
+} from "./memory-profile.js";
 import { photoDigest } from "./card.js";
 import {
   interpretReminders,
@@ -21,13 +28,16 @@ import {
   type ReminderDraft,
 } from "./reminders.js";
 import {
+  accountOptions,
   asksFinance,
+  bankIn,
   filters,
   financeActionRequest,
   financialContext,
   garage,
   interpretFinanceActions,
   ledger,
+  mentionsMoney,
   saveBook,
   type FinanceActionDraft,
 } from "./ledger.js";
@@ -36,6 +46,7 @@ import {
   Failure,
   DailyLimit,
   secret,
+  words,
   uuid,
   type Row,
 } from "./memory.js";
@@ -182,6 +193,7 @@ export interface Dialogue {
       evidence: Row[];
       personal: boolean;
       privateScope?: boolean;
+      localOnly?: boolean;
       finances?: NonNullable<Awaited<ReturnType<typeof financialContext>>>;
     },
     readLife?: (module: LifeReadModule) => Promise<Row[]>,
@@ -286,13 +298,23 @@ async function recordReminderDrafts(
 async function recordFinanceDrafts(
   m: Memory,
   drafts: FinanceActionDraft[],
+  query: string,
   key: string,
   book: { in: string[]; out: string[] },
   balances: { name: string; currency: string; balance: number }[],
   timeZone: string,
   localized: (ru: string, en: string, ka: string) => string,
 ): Promise<string> {
-  const norm = (s: string) => s.normalize("NFKC").toLowerCase();
+  const bank = bankIn(query);
+  if (bank && !drafts.some((d) => d.account && bankIn(d.account) === bank)) {
+    if (drafts.length !== 1 || drafts[0].account)
+      return localized(
+        "Не записал. Не удалось однозначно определить счёт. Пришлите операции по одной.",
+        "Nothing recorded. Please send one account and amount at a time.",
+        "არ ჩაიწერა. გამოგზავნეთ ოპერაციები ცალ-ცალკე.",
+      );
+    drafts = [{ ...drafts[0], account: bank }];
+  }
   const resolved: {
     draft: FinanceActionDraft;
     account: (typeof balances)[number] | undefined;
@@ -300,16 +322,19 @@ async function recordFinanceDrafts(
   }[] = [];
   for (const draft of drafts) {
     const options = draft.account
-      ? balances.filter((b) => norm(b.name) === norm(draft.account!))
+      ? accountOptions(balances, draft.account)
       : [];
-    const account = draft.currency
-      ? options.find((b) => b.currency === draft.currency)
-      : options[0];
-    if (!draft.currency && options.length > 1)
+    const matching = options.filter(
+      (b) => !draft.currency || b.currency === draft.currency,
+    );
+    const account = matching[0];
+    if (matching.length > 1)
       return localized(
-        "Укажите валюту счёта.",
-        "Specify the account currency.",
-        "მიუთითეთ ანგარიშის ვალუტა.",
+        "Не записал. Уточните счёт и валюту: " +
+          matching.map((b) => b.name + " " + b.currency).join(", ") +
+          ".",
+        "Not recorded. Specify the account and currency.",
+        "არ ჩაიწერა. მიუთითეთ ანგარიში და ვალუტა.",
       );
     if (draft.account && !options.length)
       return localized(
@@ -329,12 +354,6 @@ async function recordFinanceDrafts(
         "⚠️ Уточните валюту или счёт, например «10 лари на BOG».",
         "⚠️ Specify a currency or account, e.g. “10 GEL to BOG”.",
         "⚠️ მიუთითეთ ვალუტა ან ანგარიში.",
-      );
-    if (account && draft.currency && draft.currency !== account.currency)
-      return localized(
-        `⚠️ Счёт ${account.name} ведётся в ${account.currency}, а не в ${draft.currency}.`,
-        `⚠️ Account ${account.name} is kept in ${account.currency}, not ${draft.currency}.`,
-        `⚠️ ანგარიში ${account.name} იწარმოება ${account.currency}-ში.`,
       );
     if (Math.round(draft.amount * 100) < 1)
       return localized(
@@ -390,6 +409,20 @@ async function recordFinanceDrafts(
         undefined,
         { financeAccess: true },
       );
+    const [posted] = await m.rows(
+      "SELECT id FROM messages WHERE owner_id='local' AND external_id=? AND active=1 AND json_extract(meta,'$.kind')='finance' AND json_extract(meta,'$.minor')=? AND json_extract(meta,'$.currency')=? AND json_extract(meta,'$.wallet') IS ? AND json_extract(meta,'$.date')=? AND coalesce(json_extract(meta,'$.scheduled'),0)=0",
+      "item." + itemKey,
+      minor,
+      currency,
+      account?.name ?? null,
+      date,
+    );
+    if (!posted)
+      return localized(
+        "⚠️ Не удалось подтвердить операцию. Проверьте раздел «Финансы» перед повтором.",
+        "⚠️ Could not verify the entry. Check Finances before retrying.",
+        "⚠️ ჩანაწერი ვერ დადასტურდა. შეამოწმეთ ფინანსები.",
+      );
     const amountText =
       (minor > 0 ? "+" : "−") +
       (Math.abs(minor) / 100).toFixed(2) +
@@ -398,7 +431,7 @@ async function recordFinanceDrafts(
     const emoji = minor > 0 ? "💰" : "💸";
     lines.push(
       localized(
-        `${emoji} ${amountText}${account ? " на " + account.name : ""} · ${category ?? "Без категории"} · ${date.split("-").reverse().join(".")}`,
+        `${emoji} ${amountText}${account ? " на " + account.name : " · без счёта"} · ${category ?? "Без категории"} · ${date.split("-").reverse().join(".")}`,
         `${emoji} ${amountText}${account ? " to " + account.name : ""} · ${category ?? "Uncategorised"} · ${date}`,
         `${emoji} ${amountText}${account ? " " + account.name + "-ზე" : ""} · ${category ?? "კატეგორიის გარეშე"} · ${date}`,
       ),
@@ -479,7 +512,10 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     prefs.language === "ქართული" ? ka : prefs.language === "English" ? en : ru;
   const createReminder = reminderRequest(query);
   const financeQuestion = asksFinance(query);
-  const financeAction = financeActionRequest(query);
+  const remember = rememberRequest(query);
+  const financeAction = !remember && financeActionRequest(query);
+  const money = mentionsMoney(query);
+  const financialTurn = financeQuestion || financeAction || money;
   const explicitProject = namedProject(query);
   const memoryProject =
     explicitProject ??
@@ -497,11 +533,22 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         financeActionRequest(String(value ?? "")) ||
         /💰|💸|💵|\b(?:GEL|USD|EUR|RUB)\b/u.test(String(value ?? "")),
     );
+  // A financial answer can be used for a follow-up, but must not make
+  // unrelated turns financial merely because it remains in the window.
+  const useFinanceHistory =
+    financeAllowed &&
+    (financialTurn ||
+      (!profile &&
+        conversation[0] &&
+        isFinancial(conversation[0]) &&
+        /^(?:а |и |туда же|почему|объясни|продолжи|ещ[её]|and |why|what about|და |რატომ)/iu.test(
+          query,
+        )));
   const history = conversation
     .filter(
       (row) =>
         !row.protectedLife &&
-        (financeAllowed || !isFinancial(row)) &&
+        (useFinanceHistory || !isFinancial(row)) &&
         (!memoryProject || !row.project || row.project === memoryProject),
     )
     .map(({ body, kind, grounded }) => ({
@@ -510,7 +557,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       ...(grounded ? { grounded } : {}),
     }));
   const historyHasFinancialContext =
-    financeAllowed && conversation.some(isFinancial);
+    useFinanceHistory && conversation.some(isFinancial);
   const requestTime = prior?.created
     ? Date.parse(String(prior.created))
     : m.now();
@@ -526,9 +573,8 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           body: query,
           private:
             question ||
-            financeQuestion ||
+            financialTurn ||
             createReminder ||
-            financeAction ||
             historyHasFinancialContext ||
             !profile,
         },
@@ -536,17 +582,51 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         JSON.stringify({
           thread,
           kind: "user",
+          ...(financialTurn ? { financialContext: true } : {}),
           ...(memoryProject ? { memoryProject } : {}),
           ...(profile ? { memoryClass: profile } : {}),
         }),
       );
+  if (remember && !createReminder) {
+    const [saved] = await m.rows(
+      "SELECT id FROM messages WHERE id=? AND owner_id='local' AND active=1 AND private=0 AND EXISTS (SELECT 1 FROM terms WHERE id=messages.id)",
+      user.id,
+    );
+    const receipt = saved
+      ? localized(
+          "✅ Запомнил. Запись доступна в разделе «Память».",
+          "✅ Saved to Memory.",
+          "✅ მეხსიერებაში შევინახე.",
+        )
+      : financialTurn
+        ? localized(
+            "Финансовые данные не добавил в память. Операций не проводил.",
+            "Financial data was not saved to memory. No transaction was recorded.",
+            "ფინანსური მონაცემები მეხსიერებაში არ შენახულა. ოპერაცია არ შესრულებულა.",
+          )
+        : localized(
+            "Не сохранил в долгосрочную память. Уточните факт отдельным сообщением.",
+            "Not saved to memory. State the fact separately.",
+            "მეხსიერებაში არ შენახულა. ფაქტი ცალკე მომწერეთ.",
+          );
+    return m.save(
+      { key: ext + ".reply", body: receipt, private: true },
+      null,
+      JSON.stringify({
+        thread,
+        kind: "assistant",
+        parent: user.id,
+        refs: saved ? [user.id] : [],
+      }),
+    );
+  }
   // Only genuinely mixed messages (finance AND reminders together) need the
   // unified planner. Pure reminders use the dedicated branch below, which
   // resolves short relative delays ("через 15 секунд") locally with second
   // precision — a model round trip would eat the interval and only sees whole
   // minutes.
   if (createReminder && financeAction && financeAllowed && m.ai.planActions) {
-    const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
+    const timeZone = savedPrefs?.zone ?? zone ?? "Asia/Tbilisi";
     const { book, balances } = await garage(m);
     const plan = await savedPlan(
       m,
@@ -593,6 +673,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
             ? await recordFinanceDrafts(
                 m,
                 plan.finance,
+                query,
                 plan.reminders.length
                   ? await actionKey(key, "mixed-finance", 0)
                   : key,
@@ -674,7 +755,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       JSON.stringify({ thread, kind: "assistant", parent: user.id, refs: [] }),
     );
   if (financeAction) {
-    const timeZone = savedPrefs?.zone ?? zone ?? "UTC";
+    const timeZone = savedPrefs?.zone ?? zone ?? "Asia/Tbilisi";
     const say = (body: string) =>
       m.save(
         { key: ext + ".reply", body, private: true },
@@ -719,7 +800,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     if (!drafts.length)
       return say(
         localized(
-          "Укажите сумму, например «Добавь 10 лари на BOG» или «Потратил 25 лари на такси».",
+          "Не записал. Уточните сумму, валюту и счёт одной операции, например «Добавь 10 лари на BOG».",
           "Specify an amount, e.g. “Add 10 GEL to BOG” or “Spent 25 GEL on a taxi”.",
           "მიუთითეთ თანხა, მაგალითად „დაამატე 10 ლარი BOG-ზე“.",
         ),
@@ -727,6 +808,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     const message = await recordFinanceDrafts(
       m,
       drafts,
+      query,
       key,
       book,
       balances,
@@ -735,8 +817,45 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     );
     return say(message);
   }
+  const bank = bankIn(query);
+  if (
+    bank &&
+    money &&
+    !financeQuestion &&
+    !publicFreshness.test(query) &&
+    /^(?:[+−\d-]|бог(?!\p{L})|bog\b|пополни|добав|зачисл|закин|спиш|на (?:бог|bog)|в (?:бог|bog))/iu.test(
+      query,
+    )
+  )
+    return m.save(
+      {
+        key: ext + ".reply",
+        private: true,
+        body: localized(
+          "Операцию не записал. Уточните, это доход или расход? Например, «Добавь 15 лари на " +
+            bank +
+            "» или «Спиши 15 лари с " +
+            bank +
+            "».",
+          "Nothing recorded. Specify an income or expense, amount and account.",
+          "არ ჩაიწერა. მიუთითეთ შემოსავალი ან ხარჯი, თანხა და ანგარიში.",
+        ),
+      },
+      null,
+      JSON.stringify({
+        thread,
+        kind: "assistant",
+        parent: user.id,
+        financialContext: true,
+        refs: [],
+      }),
+    );
   const finances = financeQuestion
-    ? await financialContext(m, query, "zone" in prefs ? prefs.zone : "UTC")
+    ? await financialContext(
+        m,
+        query,
+        savedPrefs?.zone ?? zone ?? "Asia/Tbilisi",
+      )
     : null;
   if (financeQuestion && !finances)
     return m.save(
@@ -752,7 +871,49 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       null,
       JSON.stringify({ thread, kind: "assistant", parent: user.id, refs: [] }),
     );
+  if (
+    finances &&
+    bank &&
+    /^(?:сколько (?:у меня )?(?:денег )?(?:на|в)|(?:покажи |какой )?(?:остаток|баланс)\s|(?:show )?(?:my )?balance\s)/iu.test(
+      query,
+    ) &&
+    !/вчера|был|прошл|назад|период|за |истори|измен|сравни|\d|last |previous/iu.test(
+      query,
+    )
+  ) {
+    const balances = finances.balances.filter(
+      (b) => typeof b.account === "string" && bankIn(b.account) === bank,
+    );
+    if (balances.length)
+      return m.save(
+        {
+          key: ext + ".reply",
+          body: balances
+            .map(
+              (b) =>
+                "💵 " +
+                b.account +
+                " · **" +
+                b.balance +
+                " " +
+                b.currency +
+                "**",
+            )
+            .join("\n"),
+          private: true,
+        },
+        null,
+        JSON.stringify({
+          thread,
+          kind: "assistant",
+          parent: user.id,
+          financialContext: true,
+          refs: [],
+        }),
+      );
+  }
   const lookupStarted = performance.now();
+  const month = recalledMonth(query, requestTime);
   const lookup = {
     query,
     budget: 4800,
@@ -779,7 +940,37 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     route: search.route,
     sources: search.sources.length,
   });
-  const evidence = search.sources.filter((s) => s.id !== user.id);
+  let evidence = search.sources.filter((s) => s.id !== user.id);
+  if (month && !financeQuestion && !directWeb) {
+    const dated = await m
+      .rows(
+        "SELECT id,substr(body,1,450) AS body,created,json_extract(meta,'$.memoryClass') AS memoryClass FROM messages WHERE owner_id='local' AND active=1 AND private=0 AND json_extract(meta,'$.kind')='user' AND json_extract(meta,'$.memoryClass') IS NOT NULL AND json_extract(meta,'$.memoryProject') IS ? AND substr(created,1,7)=? ORDER BY created DESC LIMIT 6",
+        memoryProject ?? null,
+        month,
+      )
+      .catch(() => []);
+    const original = evidence;
+    evidence = original.filter((row) => String(row.created).startsWith(month));
+    for (const row of [...dated, ...original]) {
+      if (
+        !secret(String(row.body)) &&
+        !evidence.some((e) => e.id === row.id) &&
+        new TextEncoder().encode(JSON.stringify([...evidence, row])).length <=
+          lookup.budget
+      )
+        evidence.push(row);
+    }
+  }
+  const queryTerms = words(query).filter(
+    (w) => w.length >= 4 && /^\p{L}+$/u.test(w),
+  );
+  const matchesRecord =
+    !directWeb &&
+    evidence.some((row) => {
+      if (!row.memoryClass) return false;
+      const terms = new Set(words(String(row.body)));
+      return queryTerms.filter((t) => terms.has(t)).length >= 2;
+    });
   let answer = localized(
     "Сообщение сохранено. Ассистент временно недоступен.",
     "Message saved. The assistant is temporarily unavailable.",
@@ -839,6 +1030,12 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           evidence,
           personal: search.route !== "none" && search.route !== "error",
           privateScope: !!memoryProject,
+          localOnly:
+            !!month ||
+            matchesRecord ||
+            recallRequest(query) ||
+            (!!profile && !directWeb) ||
+            (money && !publicFreshness.test(query)),
           ...(finances ? { finances } : {}),
         },
         (module) => readAssistantLife(m, module),
@@ -952,7 +1149,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       ...(showLinks ? { showLinks: true } : {}),
       ...(suggestions?.length ? { suggestions } : {}),
       ...(protectedLife ? { protectedLife: true } : {}),
-      ...(finances || historyHasFinancialContext
+      ...(financialTurn || historyHasFinancialContext
         ? { financialContext: true }
         : {}),
     }),

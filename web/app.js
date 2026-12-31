@@ -1779,6 +1779,30 @@ async function persist(r, changes) {
   return saved;
 }
 let navSeq = 0;
+// Refresh after returning from Telegram, without overwriting open forms.
+document.addEventListener("visibilitychange", async () => {
+  const canRefresh = () =>
+    !document.hidden &&
+    page === "finance" &&
+    !modal.open &&
+    !pending &&
+    !$(".loginbox") &&
+    !$(".filters[open]") &&
+    rows.length <= 80;
+  if (!canRefresh()) return;
+  const seq = navSeq,
+    current = rows;
+  try {
+    const data = await api("list", { section: "finance", filter: selection });
+    if (!canRefresh() || navSeq !== seq || current !== rows) return;
+    accounts = data;
+    rows = data.items;
+    next = data.next;
+    render();
+  } catch (e) {
+    if (canRefresh() && seq === navSeq) error(e);
+  }
+});
 const backStack = [];
 async function navigate(k, filter = {}, restore = false) {
   const seq = ++navSeq;

@@ -4,6 +4,7 @@ import { pbkdf2Sync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { Local } from "../dist/local.js";
+import { life } from "../dist/life.js";
 import { Memory } from "../dist/memory.js";
 import { handle } from "../dist/worker.js";
 
@@ -273,6 +274,30 @@ try {
   await one("#finance-settings input").check();
   await click("#finance-settings .primary");
   await page.waitForSelector("#finance-settings", { state: "hidden" });
+  await act("wallets");
+  await one("#wallet [name=name]").fill("BOG");
+  await one("#wallet [name=opening]").fill("100");
+  await click("#wallet .primary");
+  await visible('#modal .rowwrap:has-text("BOG")');
+  await act("close");
+  await visible('.account:has-text("BOG"):has-text("100,00")');
+  await life(m, "talk", {
+    thread: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    query: "добавь 15 лари в бог",
+  });
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await visible('.account:has-text("BOG"):has-text("115,00")');
+  const testEntry = (
+    await life(m, "list", { section: "finance", filter: { wallet: "BOG" } })
+  ).items[0];
+  await life(m, "delete", { id: testEntry.id });
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await visible('.account:has-text("BOG"):has-text("100,00")');
   await act("financeSettings");
   assert.equal(await one("#finance-settings input").isChecked(), true);
   await one("#finance-settings input").uncheck();

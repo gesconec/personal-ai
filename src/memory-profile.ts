@@ -12,19 +12,75 @@ export function namedProject(text: string) {
   return label ? projectLabel(label) : undefined;
 }
 export function historicalQuestion(text: string) {
-  return /истори|раньше|прежн|прошл[аыое]|с чего начал|\b(?:previous|before|historical|used to)\b|ადრე|ისტორია/iu.test(
+  return /истори|раньше|прежн|прошл[аыое]|с чего начал|(?:дн\p{L}*|недел\p{L}*|месяц\p{L}*|год\p{L}*|лет)\s+назад|\b(?:previous|before|historical|used to|ago|last year|last month)\b|ადრე|ისტორია|წინ(?!\p{L})/iu.test(
     text,
   );
+}
+const remember =
+  /^(?:пожалуйста[,\s]+)?(?:запомни(?:те)?|сохрани в памяти|запиши в память|(?:please )?remember|დაიმახსოვრე)(?!\p{L})[\s,:—-]*(?:(?:что|that|რომ)\s+)?/iu;
+export function rememberRequest(text: string) {
+  return (
+    remember.test(text) &&
+    /\p{L}|\d/u.test(text.replace(remember, "")) &&
+    !/[?？]/u.test(text)
+  );
+}
+export function recallRequest(text: string) {
+  return /(?:^|[^\p{L}])(?:помнишь|вспомни|вспомнишь|в памяти|напомни мне|я (?:говорил\p{L}*|рассказывал\p{L}*|упоминал\p{L}*|просил\p{L}*|предпочитаю|люблю|забрал\p{L}*|оставил\p{L}*|положил\p{L}*)|мы (?:решили|обсуждали|договорились)|do you remember|i told you|გახსოვს|გაიხსენე)(?!\p{L})/iu.test(
+    text,
+  );
+}
+// Use a time cue for past conversations only. Event dates can differ from
+// message dates, so never apply this to arbitrary questions about events.
+export function recalledMonth(text: string, now: number) {
+  if (
+    !/(?:говорил|писал|обсуждал|упоминал|рассказывал|просил|мы решили|мы договорились|i told you|we discussed|განვიხილეთ)/iu.test(
+      text,
+    )
+  )
+    return null;
+  const match = text.match(
+    /(?:^|\s)(\d{1,3}|три|шесть|three|six|სამი|ექვსი)\s+(?:месяц\p{L}* назад|months? ago|თვის წინ)/iu,
+  );
+  const months = match
+    ? /^\d+$/u.test(match[1])
+      ? Number(match[1])
+      : /три|three|სამი/iu.test(match[1])
+        ? 3
+        : 6
+    : /год назад|a year ago|ერთი წლის წინ/iu.test(text)
+      ? 12
+      : 0;
+  if (!months) return null;
+  const date = new Date(now);
+  return new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - months, 1),
+  )
+    .toISOString()
+    .slice(0, 7);
 }
 export function memoryProfile(text: string, project?: string) {
   if (/^!\p{L}/u.test(text)) return "fact";
   if (
     /[?？]/u.test(text) ||
+    /(?:не (?:запоминай|сохраняй|записывай)|do not (?:remember|save)|don't (?:remember|save)|არ დაიმახსოვრო)/iu.test(
+      text,
+    ) ||
     /(?:^|[^\p{L}])(?:представь|допустим|гипотетически|если бы|шучу|например|возможно|наверное|suppose|imagine|hypothetical|just kidding|maybe|დავუშვათ|ალბათ)(?!\p{L})/iu.test(
       text,
     )
   )
     return null;
+  if (rememberRequest(text)) return "fact";
+  if (
+    /^(?:(?:вчера|сегодня|позавчера|на прошлой неделе|недавно|yesterday|today|last week|გუშინ|დღეს)[,\s]+)?(?:(?:я|мы|i|we|მე)\s+)?(?:забрал|оставил|положил|получил|закончил|встретил|переехал|посетил|подписал|сдал|отправил|записал)(?:а|и)?(?:сь|ся)?(?!\p{L})/iu.test(
+      text,
+    ) ||
+    /^(?:(?:yesterday|today|last week)[,\s]+)?(?:i|we) (?:met|moved|picked up|left|stored|signed|finished|visited|sent)\b|^(?:(?:გუშინ|დღეს|მე)\s+)*(?:შევხვდი|ავიღე|დავტოვე|გავაგზავნე)(?!\p{L})/iu.test(
+      text,
+    )
+  )
+    return "event";
   if (
     /(?:^|[^\p{L}])(?:предпочитаю|не люблю|люблю|нравится|prefer|dislike|like to|მირჩევნია|მომწონს)(?!\p{L})/iu.test(
       text,

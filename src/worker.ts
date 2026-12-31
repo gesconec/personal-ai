@@ -392,7 +392,7 @@ function assistantModel(
       const style =
         localDefaults +
         concierge +
-        " Respect preferences.style for the owner's preferred form of address. Use structured records before considering search.";
+        " Respect preferences.style for the owner's preferred form of address. Use structured records before considering search. Use evidence.created as the recording date. Resolve relative dates inside old messages relative to that date. Prefer later corrections for current facts and the relevant past state for historical questions. Distinguish recording dates from event dates. Never claim to have written to a ledger or changed a balance. You cannot post transactions in this response. Only finances.balances and the supplied ledger are authoritative for money, never chat history or memory.";
       const localPrompt =
         prompt.replace(
           / You may search the web:.*?(?= Distinguish current)/u,
@@ -523,7 +523,10 @@ function assistantModel(
       )
         return answerFromLife("garage");
       const query =
-        input.finances || input.privateScope || briefSocial(input.query)
+        input.finances ||
+        input.privateScope ||
+        input.localOnly ||
+        briefSocial(input.query)
           ? ""
           : publicQuery(requestQuery);
       const selected = await (connection ??= resolve());
