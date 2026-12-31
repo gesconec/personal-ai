@@ -177,6 +177,8 @@ export interface Dialogue {
       query: string;
       preferences: unknown;
       history: Row[];
+      publicHistory?: string[];
+      localTime?: string;
       evidence: Row[];
       personal: boolean;
       privateScope?: boolean;
@@ -189,6 +191,9 @@ export interface Dialogue {
     retryable?: boolean;
     usedLife?: boolean;
     grounded?: boolean;
+    webTurn?: boolean;
+    suggestions?: { title: string; url: string }[];
+    showLinks?: boolean;
     protectedLife?: boolean;
   }>;
 }
@@ -459,7 +464,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     currentSettings(m),
     financialPermission(m),
     m.rows(
-      "SELECT substr(m.body,1,750) AS body,json_extract(m.meta,'$.kind') AS kind,json_extract(m.meta,'$.financialContext') AS finance,json_extract(m.meta,'$.grounded') AS grounded,json_extract(m.meta,'$.protectedLife') AS protectedLife,json_extract(m.meta,'$.memoryProject') AS project,p.body AS prompt FROM messages m LEFT JOIN messages p ON p.id=json_extract(m.meta,'$.parent') WHERE m.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind') IN ('user','assistant') AND m.external_id<>? ORDER BY coalesce(p.rowid,m.rowid) DESC,m.rowid DESC LIMIT 8",
+      "SELECT substr(m.body,1,750) AS body,json_extract(m.meta,'$.kind') AS kind,json_extract(m.meta,'$.financialContext') AS finance,json_extract(m.meta,'$.grounded') AS grounded,json_extract(m.meta,'$.webTurn') AS webTurn,json_extract(m.meta,'$.protectedLife') AS protectedLife,json_extract(m.meta,'$.memoryProject') AS project,p.body AS prompt FROM messages m LEFT JOIN messages p ON p.id=json_extract(m.meta,'$.parent') AND p.active=1 AND json_extract(p.meta,'$.thread')=json_extract(m.meta,'$.thread') WHERE m.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind') IN ('user','assistant') AND m.external_id<>? ORDER BY coalesce(p.rowid,m.rowid) DESC,m.rowid DESC LIMIT 12",
       thread,
       ext,
     ),
@@ -783,13 +788,48 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   let offline = !respond;
   let retryable = false;
   let grounded = false;
+  let webTurn = false;
+  let suggestions: Awaited<ReturnType<Dialogue>>["suggestions"];
+  let showLinks = false;
   let protectedLife = false;
   let refs: string[] = [];
   if (respond) {
     try {
+      // Only consecutive public requests in this thread. Never pass answer
+      // text, private records or a derived model summary into a web search.
+      const publicHistory: string[] = [];
+      for (let i = 0; i < conversation.length; i += 2) {
+        const row = conversation[i];
+        if (
+          row.kind !== "assistant" ||
+          !(row.webTurn || row.grounded) ||
+          row.project ||
+          row.protectedLife ||
+          !row.prompt ||
+          conversation[i + 1]?.kind !== "user" ||
+          asksFinance(String(row.prompt)) ||
+          financeActionRequest(String(row.prompt))
+        )
+          break;
+        publicHistory.unshift(String(row.prompt));
+      }
+      const timeZone = savedPrefs?.zone ?? zone ?? "Asia/Tbilisi";
       const result = await respond(
         {
           query,
+          publicHistory,
+          localTime:
+            new Intl.DateTimeFormat("sv-SE", {
+              timeZone,
+              year: "numeric",
+              month: "2-digit",
+              day: "2-digit",
+              hour: "2-digit",
+              minute: "2-digit",
+              hourCycle: "h23",
+            }).format(requestTime) +
+            " " +
+            timeZone,
           preferences: prefs && {
             name: prefs.name,
             style: prefs.style,
@@ -805,6 +845,9 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       );
       retryable = result.retryable === true;
       grounded = result.grounded === true;
+      webTurn = result.webTurn === true;
+      suggestions = result.suggestions;
+      showLinks = result.showLinks === true;
       protectedLife = result.protectedLife === true;
       const selected = evidence.filter((s) =>
         result.ids.includes(String(s.id)),
@@ -840,7 +883,11 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
                 "ჩანაწერებში დასტური ვერ ვიპოვე. დააზუსტეთ კითხვა ან დაამატეთ ჩანაწერი.",
               )
             : result.answer;
-      if (unsupported) refs = [];
+      if (unsupported) {
+        refs = [];
+        webTurn = grounded = false;
+        suggestions = undefined;
+      }
     } catch (error) {
       offline = true;
       diagnostic("response", { ok: false, status: errorCode(error) });
@@ -901,6 +948,9 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         : {}),
       ...(memoryProject ? { memoryProject } : {}),
       ...(grounded ? { grounded: true } : {}),
+      ...(webTurn ? { webTurn: true } : {}),
+      ...(showLinks ? { showLinks: true } : {}),
+      ...(suggestions?.length ? { suggestions } : {}),
       ...(protectedLife ? { protectedLife: true } : {}),
       ...(finances || historyHasFinancialContext
         ? { financialContext: true }

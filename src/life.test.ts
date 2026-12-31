@@ -873,7 +873,7 @@ test("respond searches the web for external questions and cites sources", async 
     assert.equal(tavilyCalls, 1);
     assert.equal(deepseekCalls, 1);
     assert.match(result.answer, /2\.7 GEL/);
-    assert.match(result.answer, /example\.com\/rate/);
+    assert.doesNotMatch(result.answer, /https?:|Источники|\(\)/u);
     assert.deepEqual(result.ids, []);
   } finally {
     globalThis.fetch = network;
@@ -2111,7 +2111,7 @@ test("empty web results get a simpler query and links come only from returned so
       });
     };
     const result = await ai.respond!({
-      query: "Какой сейчас курс лари?",
+      query: "Какой сейчас курс лари? Дай ссылки",
       preferences: {},
       history: [],
       evidence: [],

@@ -1,5 +1,5 @@
 import { financeCharts, badge } from "./finance.js";
-import { chatHtml } from "./chat-format.js";
+import { answerText, chatHtml, googleSuggestions } from "./chat-format.js";
 import { directoryUI } from "./pickers.js";
 import { makeLibrary } from "./library.js";
 import { bindPhoto, displayPhoto, photoControl } from "./photo.js";
@@ -879,8 +879,26 @@ async function sectionData(payload) {
   }
   return result;
 }
-function chatText(body) {
-  return chatHtml(body, true);
+function chatText(body, meta) {
+  if (meta.kind !== "assistant") return chatHtml(body, true);
+  const suggestions = googleSuggestions(meta.suggestions);
+  return (
+    chatHtml(meta.showLinks ? body : answerText(body), true) +
+    (suggestions.length
+      ? '<div class="flex wrap">' +
+        suggestions
+          .map(
+            ({ title, url }) =>
+              '<a class="link" target="_blank" rel="noopener noreferrer" href="' +
+              esc(url) +
+              '">🔎 ' +
+              esc(title) +
+              "</a>",
+          )
+          .join("") +
+        "</div>"
+      : "")
+  );
 }
 function chat() {
   const log = rows.filter((r) => r.meta.thread === thread).reverse();
@@ -904,7 +922,7 @@ function chat() {
               date(r.created, { hour: "2-digit", minute: "2-digit" }) +
               icon("view:" + r.id, "ellipsis", "Открыть запись") +
               "</small>" +
-              chatText(r.body) +
+              chatText(r.body, r.meta) +
               (r.meta.retryable && r.meta.requestKey
                 ? "<div>" +
                   btn(

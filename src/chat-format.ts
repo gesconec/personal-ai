@@ -11,6 +11,59 @@ export const escapeChat = (text: string) =>
       })[character]!,
   );
 
+// Also handle older saved replies containing an appended source list.
+export function answerText(text: string): string {
+  if (text.includes("\x60")) {
+    return text
+      .split(/(\x60{3}[\s\S]*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60)/gu)
+      .map((part, i) => (i % 2 ? part : cleanProse(part)))
+      .join("")
+      .trim();
+  }
+  return cleanProse(text).trim();
+}
+
+function cleanProse(text: string) {
+  return text
+    .replace(
+      /\n+(?:#{1,6}\s*)?\**(?:Источники|Поиск Google|Sources|წყაროები)\**:?[ \t]*\n(?=[\s\S]*https?:\/\/)[\s\S]*$/iu,
+      "",
+    )
+    .replace(/\[([^\]\n]+)\]\(https?:\/\/[^\s)]*\)/giu, (_, label: string) =>
+      /^(?:https?:\/\/|(?:[\w-]+\.)+\w{2,}\/?$)/iu.test(label) ? "" : label,
+    )
+    .replace(/(?:\s*[(<])?https?:\/\/[^\s<>)\]]+[)>]?/giu, "")
+    .replace(/(?<=\S)[ \t]+\[\d+(?:,\s*\d+)*\](?=[.,!? \n]|$)/gu, "")
+    .replace(/^[ \t]*[•*-][ \t]*$/gmu, "")
+    .replace(/[ \t]+([.,!?])/gu, "$1")
+    .replace(/\n{3,}/gu, "\n\n");
+}
+
+export function googleSuggestions(
+  value: unknown,
+): { title: string; url: string }[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item) => {
+      if (
+        typeof item?.title !== "string" ||
+        !item.title.trim() ||
+        typeof item.url !== "string" ||
+        !URL.canParse(item.url)
+      )
+        return false;
+      const url = new URL(item.url);
+      return (
+        url.protocol === "https:" &&
+        /^(?:www\.)?google\.com$/iu.test(url.hostname) &&
+        !url.username &&
+        !url.password &&
+        url.pathname === "/search"
+      );
+    })
+    .slice(0, 5);
+}
+
 export function chatHtml(text: string, web = false): string {
   const inline = (line: string, depth = 0): string => {
     if (depth > 3) return escapeChat(line);

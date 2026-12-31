@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { chatHtml } from "./chat-format.js";
+import { answerText, chatHtml, googleSuggestions } from "./chat-format.js";
 import { life } from "./life.js";
 import { Failure, type Memory } from "./memory.js";
 
@@ -149,7 +149,10 @@ export async function telegram(
   let key = originalKey;
   let retry = false;
 
-  const send = (answer: string, markdown = false) => {
+  const send = (answer: string, markdown = false, suggestions?: unknown) => {
+    const buttons = googleSuggestions(suggestions).map(({ title, url }) => [
+      { text: "🔎 " + title, url },
+    ]);
     const bounded = answer.slice(0, 4095).replace(/[\uD800-\uDBFF]$/u, "");
     let formatted: string | undefined;
     if (markdown) {
@@ -160,15 +163,21 @@ export async function telegram(
           .replace(/&(?:amp|lt|gt|quot|#39);/gu, "x");
         formatted = visible.length <= 4096 ? html : chatHtml(bounded);
       } catch {
-        // A malformed answer should still be delivered as plain text.
+        // Never fall back to raw Markdown or long redirect URLs.
+        formatted = undefined;
       }
     }
     return Response.json(
       {
         method: "sendMessage",
         chat_id: chat.id,
-        text: formatted || bounded,
+        text:
+          formatted ||
+          (markdown ? answerText(bounded).replace(/\*\*|__/gu, "") : bounded),
         ...(formatted ? { parse_mode: "HTML" } : {}),
+        ...(buttons.length
+          ? { reply_markup: { inline_keyboard: buttons } }
+          : {}),
         link_preview_options: { is_disabled: true },
         reply_parameters: { message_id, allow_sending_without_reply: true },
       },
@@ -242,11 +251,14 @@ export async function telegram(
       memory.ai.respond,
     )) as { id: string };
     const [saved] = await memory.rows(
-      "UPDATE messages SET meta=json_set(meta,'$.telegramDelivered',1) WHERE id=? AND active=1 AND json_extract(meta,'$.kind')='assistant' AND json_extract(meta,'$.telegramDelivered') IS NULL RETURNING body",
+      "UPDATE messages SET meta=json_set(meta,'$.telegramDelivered',1) WHERE id=? AND active=1 AND json_extract(meta,'$.kind')='assistant' AND json_extract(meta,'$.telegramDelivered') IS NULL RETURNING body,meta",
       reply.id,
     );
     if (!saved) return ack();
-    const answer = String(saved.body);
+    const meta = JSON.parse(String(saved.meta));
+    const answer = meta.showLinks
+      ? String(saved.body)
+      : answerText(String(saved.body)) || "⚠️ Не удалось составить ответ.";
     const prefix = Array.from(text).slice(0, 260).join("");
     return send(
       voice
@@ -257,6 +269,7 @@ export async function telegram(
             answer
         : answer,
       true,
+      meta.suggestions,
     );
   } catch (error) {
     if (error instanceof Failure && error.code === 422)

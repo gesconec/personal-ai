@@ -3,7 +3,11 @@ import worker from "../.wrangler/check/worker.js";
 import { readFileSync } from "node:fs";
 import { pbkdf2Sync, randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
-import { chatHtml } from "../dist/chat-format.js";
+import {
+  answerText,
+  chatHtml,
+  googleSuggestions,
+} from "../dist/chat-format.js";
 const key = randomBytes(32).toString("hex");
 const mf = await getPlatformProxy({
   configPath: "wrangler.local.jsonc",
@@ -93,7 +97,7 @@ try {
   };
   const originalFetch = globalThis.fetch;
   const calledModels = [];
-  const forecasts = [];
+  const publicCalls = [];
   globalThis.fetch = async (url, init) => {
     const host = new URL(String(url)).hostname;
     const sent = JSON.parse(init.body);
@@ -104,12 +108,16 @@ try {
       const probe = modelInput.check === true;
       assert.equal(init.headers["x-goog-api-key"], "synthetic-gemini-key");
       if (sent.tools) {
-        if (modelInput.query.includes("Погода"))
-          forecasts.push(modelInput.query);
+        publicCalls.push(modelInput);
+        assert.match(
+          modelInput.localTime,
+          /^\d{4}-\d\d-\d\d \d\d:\d\d Asia\/Tbilisi$/u,
+        );
+        assert.match(sent.systemInstruction.parts[0].text, /USD\/GEL/u);
         assert.deepEqual(sent.tools, [{ googleSearch: {} }]);
         assert.deepEqual(
           Object.keys(modelInput),
-          ["query", "language"].filter(
+          ["query", "previousQuestions", "localTime", "language"].filter(
             (name) => name === "query" || name in modelInput,
           ),
         );
@@ -129,7 +137,9 @@ try {
               content: {
                 parts: [
                   {
-                    text: "В новой версии Firefox обновили защиту от отслеживания.",
+                    text: modelInput.query.startsWith("А завтра")
+                      ? "🌦️ Завтра **+12 °C**.\n\nИсточники\n• example.test — https://vertexaisearch.cloud.google.com/grounding-api-redirect/long"
+                      : "В новой версии Firefox обновили защиту от отслеживания.",
                   },
                 ],
               },
@@ -230,8 +240,9 @@ try {
     for (const [query, expected] of [
       [
         "Что изменилось в новой версии Firefox?",
-        /обновили защиту[\s\S]+example\.test\/notes/u,
+        /обновили защиту от отслеживания\.$/u,
       ],
+      ["Новости Firefox, дай ссылки", /example\.test\/notes/u],
       ["Какие новости про Firefox, несовместимая модель?", /Ответ Gemini/u],
     ]) {
       const { payload: answer } = await callModelWorker("talk", {
@@ -321,6 +332,7 @@ try {
       "generativelanguage.googleapis.com",
       "generativelanguage.googleapis.com",
       "generativelanguage.googleapis.com",
+      "generativelanguage.googleapis.com",
       "api.openai.com",
       "api.openai.com",
       "api.deepseek.com",
@@ -343,16 +355,93 @@ try {
       return history[0].body;
     };
     const weatherThread = crypto.randomUUID();
-    for (const query of ["Погода в Тбилиси", "А завтра?", "А послезавтра?"])
-      assert.match(
-        await askThread(query, weatherThread),
-        /\[Firefox\]\(https:\/\/www\.google\.com\/search/u,
-      );
-    assert.deepEqual(forecasts, [
+    for (const query of [
       "Погода в Тбилиси",
-      "Погода в Тбилиси — А завтра?",
-      "Погода в Тбилиси — А послезавтра?",
+      "А завтра ?",
+      "А в Батуми?",
+      "Вечером?",
+    ])
+      assert.doesNotMatch(
+        await askThread(query, weatherThread),
+        /https?:|Источники/u,
+      );
+    assert.deepEqual(
+      publicCalls.slice(-4).map((call) => call.previousQuestions),
+      [
+        undefined,
+        ["Погода в Тбилиси"],
+        ["Погода в Тбилиси", "А завтра ?"],
+        ["Погода в Тбилиси", "А завтра ?", "А в Батуми?"],
+      ],
+    );
+    await askThread("Какой курс доллара?", weatherThread);
+    assert.equal(publicCalls.at(-1).previousQuestions, undefined);
+    assert.match(publicCalls.at(-1).query, /USD\/GEL/u);
+    await askThread("А евро?", weatherThread);
+    assert.deepEqual(publicCalls.at(-1).previousQuestions, [
+      "Какой курс доллара?",
     ]);
+    await askThread("А за 200?", weatherThread);
+    assert.deepEqual(publicCalls.at(-1).previousQuestions, [
+      "Какой курс доллара?",
+      "А евро?",
+    ]);
+    for (const [query, pattern] of [
+      ["დოლარის კურსი", /USD\/GEL/u],
+      ["EUR exchange rate", /EUR\/GEL/u],
+      ["Курс доллара к рублю", /^Курс доллара к рублю$/u],
+    ]) {
+      await askThread(query, crypto.randomUUID());
+      assert.match(publicCalls.at(-1).query, pattern);
+      assert.equal(publicCalls.at(-1).previousQuestions, undefined);
+    }
+    for (const [message_id, text] of [
+      [43, "Погода в Кутаиси"],
+      [44, "А завтра ?"],
+    ]) {
+      const response = await worker.fetch(
+        new Request("http://localhost/v1/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": telegramSecret },
+          body: JSON.stringify({
+            update_id: message_id,
+            message: {
+              message_id,
+              from: { id: 4242, is_bot: false },
+              chat: { id: 4242, type: "private" },
+              text,
+            },
+          }),
+        }),
+        {
+          ...configured,
+          TELEGRAM_OWNER_ID: "4242",
+          TELEGRAM_WEBHOOK_SECRET: telegramSecret,
+        },
+      );
+      const sent = await response.json();
+      assert.equal(sent.parse_mode, "HTML");
+      assert.doesNotMatch(sent.text, /https?:|Источники|\*\*/u);
+      assert.equal(sent.reply_markup.inline_keyboard[0][0].text, "🔎 Firefox");
+      if (message_id === 44) {
+        assert.equal(sent.text, "🌦️ Завтра <b>+12 °C</b>.");
+        assert.deepEqual(publicCalls.at(-1).previousQuestions, [
+          "Погода в Кутаиси",
+        ]);
+      }
+    }
+    assert.deepEqual(
+      googleSuggestions([
+        { title: "bad", url: "https://google.com.bad.test/search" },
+      ]),
+      [],
+    );
+    assert.equal(
+      answerText(
+        "🌦️ **+15 °C** [1]\n\nИсточники\n• example.test — https://example.test/test",
+      ),
+      "🌦️ **+15 °C**",
+    );
     const garageThread = crypto.randomUUID();
     const vehicle = {
       kind: "car",
@@ -382,6 +471,8 @@ try {
     });
     assert.match(await askThread("Какого она года?", garageThread), /2022/u);
     assert.equal(calledModels.length, callsBeforeGarage);
+    await askThread("Погода в Батуми", garageThread);
+    assert.equal(publicCalls.at(-1).previousQuestions, undefined);
     await callModelWorker("delete", { id: updatedCar.id });
     await callModelWorker("delete", { id: secondCar.id });
     assert.equal(
