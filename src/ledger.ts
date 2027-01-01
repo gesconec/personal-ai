@@ -763,7 +763,7 @@ export async function financialContext(m: Memory, query: string, zone: string) {
     })),
   };
 }
-function nextDate(date: string, months: number) {
+export function nextDate(date: string, months: number) {
   const d = new Date(date + "T00:00:00Z"),
     original = d.getUTCDate();
   d.setUTCMonth(d.getUTCMonth() + months + 1, 0);
@@ -831,6 +831,7 @@ export async function garage(m: Memory) {
         }));
       return {
         ...car,
+        vehicle: car.vehicle,
         history,
         maintenance,
         odometer: readings.length ? Math.max(...readings) : null,

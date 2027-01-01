@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { vehicleProposal } from "./vehicle-expense.js";
 import { briefSocial, publicFreshness } from "./assistant-runtime.js";
 import { interpretReminder, reminderDraft } from "./reminders.js";
 import { financeActionDraft } from "./ledger.js";
@@ -49,6 +50,7 @@ export const intentPrompt = [
 ].join(" ");
 
 export const proposalSchema = z.discriminatedUnion("kind", [
+  vehicleProposal,
   z.strictObject({
     kind: z.literal("undo"),
     id: z.uuid(),

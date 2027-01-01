@@ -236,7 +236,15 @@ export class Memory {
     meta = "{}",
     allowShare = false,
     attachment?: { image?: string | null },
-    guard?: { financeAccess?: boolean },
+    guard?: {
+      financeAccess?: boolean;
+      vehicleVersions?: {
+        car: string;
+        book: string;
+        previous: string | null;
+        service: boolean;
+      };
+    },
   ) {
     const { key, body, created, private: hidden } = message.parse(input);
     const id = crypto.randomUUID(),
@@ -249,6 +257,12 @@ export class Memory {
           "AND NOT EXISTS(SELECT 1 FROM json_each(?,'$.refs') ref WHERE NOT EXISTS(SELECT 1 FROM messages WHERE id=ref.value AND active=1 AND private=0)) " +
           (guard?.financeAccess
             ? "AND EXISTS(SELECT 1 FROM messages WHERE owner_id='local' AND active=1 AND json_extract(meta,'$.kind')='book' AND json_extract(body,'$.assistantAccess')=1) "
+            : "") +
+          (guard?.vehicleVersions
+            ? "AND EXISTS(SELECT 1 FROM messages WHERE id=? AND active=1 AND json_extract(meta,'$.kind')='car' AND coalesce(json_extract(meta,'$.former'),0)=0) AND EXISTS(SELECT 1 FROM messages WHERE id=? AND active=1 AND json_extract(meta,'$.kind')='book') " +
+              (guard.vehicleVersions.service
+                ? "AND (SELECT id FROM messages WHERE active=1 AND json_extract(meta,'$.kind')='finance' AND json_extract(meta,'$.service')=1 AND json_extract(meta,'$.vehicle')=json_extract(?,'$.vehicle') AND json_extract(meta,'$.folder')=json_extract(?,'$.folder') ORDER BY json_extract(meta,'$.date') DESC,rowid DESC LIMIT 1) IS ? "
+                : "")
             : "") +
           "ON CONFLICT(owner_id,external_id) DO NOTHING",
         id,
@@ -268,6 +282,15 @@ export class Memory {
         meta,
         meta,
         meta,
+        ...(guard?.vehicleVersions
+          ? [
+              guard.vehicleVersions.car,
+              guard.vehicleVersions.book,
+              ...(guard.vehicleVersions.service
+                ? [meta, meta, guard.vehicleVersions.previous]
+                : []),
+            ]
+          : []),
       ],
       [
         "UPDATE messages SET active=0 WHERE id=? AND EXISTS(SELECT 1 FROM messages WHERE id=?)",

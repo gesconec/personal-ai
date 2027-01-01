@@ -25,6 +25,7 @@ function describe(row: Row, t: Localize) {
       meta.currency +
       " · " +
       (meta.wallet ?? t("без счёта", "no account", "ანგარიშის გარეშე")) +
+      (meta.vehicle ? " · 🚗 " + String(row.body).slice(0, 180) : "") +
       " · " +
       meta.date
     );

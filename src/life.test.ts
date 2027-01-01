@@ -771,6 +771,200 @@ test("a repeated manual send needs confirmation, but an idempotent retry replays
   assert.match(await ask(cmd), /1545\.00/u);
   assert.equal((await list()).length, 3);
 });
+test("one approved service drives Garage, Finance and next service, including replay and undo", async () => {
+  const { post, ask, list, thread, calls } = await concierge();
+  const car = await post("life/save", {
+    key: id(),
+    kind: "car",
+    body: "BMW X5",
+    private: true,
+    mileage: 79000,
+  });
+  const cmd = "Поменял масло в BMW за 250 лари с BOG";
+  assert.match(
+    await ask(cmd),
+    /BMW X5.*Замена масла[\s\S]*250\.00 GEL.*BOG[\s\S]*Подтверждаю/u,
+  );
+  assert.equal((await list()).length, 0);
+  assert.match(
+    await ask("Пробег 80 000 км, следующее ТО через 10 000 км или 6 месяцев"),
+    /90000 км или 2027-03-01/u,
+  );
+  const key = id();
+  const result = await ask("Подтверждаю", thread, key);
+  assert.match(result, /гараж и финансы[\s\S]*1250\.00 GEL[\s\S]*90000 км/u);
+  assert.equal(await ask("Подтверждаю", thread, key), result);
+  await ask("Подтверждаю");
+  const report = await post("life/list", {
+    section: "finance",
+    filter: { vehicle: car.id },
+  });
+  assert.equal(report.items.length, 1);
+  assert.equal(report.items[0].meta.wallet, "BOG");
+  assert.equal(report.items[0].meta.minor, -25000);
+  assert.equal(report.items[0].private, 1);
+  assert.equal(report.cars[0].odometer, 80000);
+  assert.equal(report.cars[0].maintenance[0].targetMileage, 90000);
+  assert.equal(report.cars[0].maintenance[0].dueDate, "2027-03-01");
+  assert.equal(report.totals[0].spent, 25000);
+  assert.match(await ask(cmd), /пробег/u);
+  const second = await ask("Пробег 89500 км");
+  assert.match(second, /99500 км/u);
+  assert.match(second, /Похожий расход/u);
+  assert.match(await ask("Подтверждаю"), /1000\.00 GEL/u);
+  assert.match(await ask("Отмени последний расход"), /Замена масла.*BMW X5/u);
+  await ask("Подтверждаю");
+  const after = await post("life/garage");
+  assert.equal(after.cars[0].maintenance[0].targetMileage, 90000);
+  assert.equal(after.balances[0].balance, 125000);
+  assert.equal(calls.length, 0);
+});
+test("vehicle previews check vehicle lifecycle, ambiguity and access, without changing unrelated commands", async () => {
+  const { ask, list, post, deny } = await concierge();
+  const car = await post("life/save", {
+    key: id(),
+    kind: "car",
+    body: "BMW X5",
+    private: true,
+  });
+  await post("life/save", {
+    key: id(),
+    kind: "car",
+    body: "BMW X3",
+    private: true,
+  });
+  const cmd = "Поменял масло в BMW за 250 лари с BOG";
+  assert.match(await ask(cmd), /Уточните автомобиль/u);
+  await ask("Подтверждаю");
+  const exact = cmd.replace("BMW", "BMW X5");
+  assert.match(await ask(exact), /Подтверждаю/u);
+  await post("life/save", {
+    key: id(),
+    kind: "car",
+    body: "BMW X5",
+    private: true,
+    former: true,
+    revision: car.id,
+  });
+  assert.match(await ask("Подтверждаю"), /изменились/u);
+  assert.match(await ask(exact), /Уточните/u);
+  assert.match(await ask(cmd.replace("BMW", "Audi")), /Уточните/u);
+  const active = cmd.replace("BMW", "BMW X3");
+  for (const q of [
+    active + " и 30 за парковку",
+    active + " и TBC",
+    active.replace("BOG", "другого счёта"),
+    active + "?",
+    "А если " + active,
+    "Не записывай, " + active,
+  ]) {
+    await ask(q);
+    await ask("Подтверждаю");
+  }
+  await ask(active);
+  await ask("Отмена");
+  await ask("Подтверждаю");
+  assert.equal((await list()).length, 0);
+  assert.match(
+    await ask("Спиши 10 лари с BOG за ремонт квартиры"),
+    /1490\.00/u,
+  );
+  assert.equal((await list())[0].meta.vehicle, undefined);
+  assert.match(await ask(active), /Подтверждаю/u);
+  await deny();
+  assert.match(await ask("Подтверждаю"), /Доступ ассистента/u);
+  assert.match(await ask(active), /Доступ ассистента/u);
+  assert.equal((await list()).length, 1);
+});
+test("fuel uses existing primary vehicle and aliases, never a service interval", async () => {
+  const { ask, post, list } = await concierge();
+  const car = await post("life/save", {
+    key: id(),
+    kind: "car",
+    body: "BMW X5",
+    private: true,
+  });
+  await post("life/save", {
+    key: id(),
+    kind: "car",
+    body: "Audi A4",
+    private: true,
+  });
+  await ask("Запомни: моя основная машина — BMW X5");
+  await ask("Запомни: рыжий — счёт BOG");
+  assert.match(
+    await ask("Заправился на 90,50 лари с рыжий"),
+    /BMW X5.*Топливо/u,
+  );
+  assert.match(await ask("Подтверждаю"), /1409\.50/u);
+  const [fuel] = await list();
+  assert.equal(fuel.meta.vehicle, car.id);
+  assert.equal(fuel.meta.service, undefined);
+  assert.match(
+    await ask("Changed oil on Audi A4 for 35 USD from TBC"),
+    /Audi A4.*Замена масла/u,
+  );
+  assert.match(await ask("Confirm"), /52\.00 USD/u);
+  assert.match(
+    await ask("შევცვალე ზეთი BMW X5 120 ლარი BOG"),
+    /BMW X5.*Замена масла/u,
+  );
+  assert.match(await ask("ვადასტურებ"), /1289\.50 GEL/u);
+  assert.equal((await list()).length, 3);
+});
+test("service guard rechecks intervals and book, supports multi-turn corrections and keeps unrecognised models out", async () => {
+  const { ask, post, list } = await concierge();
+  const car = await post("life/save", {
+    key: id(),
+    kind: "car",
+    body: "BMW X5",
+    private: true,
+  });
+  const cmd = "Поменял масло в БМВ за 200 лари с BOG";
+  assert.doesNotMatch(
+    await ask("Поменял масло в BMW X7 200 лари с BOG"),
+    /Подтверждаю/u,
+  );
+  assert.match(await ask(cmd), /Подтверждаю/u);
+  assert.match(await ask("Через 10000 км"), /пробег/u);
+  assert.match(await ask("Пробег 90 000 км"), /100000 км/u);
+  assert.match(await ask("Нет, сумма 199,99"), /199\.99 GEL/u);
+  assert.match(await ask("Подтверждаю"), /1300\.01 GEL/u);
+  const [saved] = await list();
+  assert.equal(saved.meta.vehicle, car.id);
+  assert.equal(saved.meta.intervalKm, 10000);
+  assert.equal(saved.meta.minor, -19999);
+  const next = cmd + ", пробег 98000 км";
+  assert.match(await ask(next), /108000 км/u);
+  await post("life/save", {
+    key: id(),
+    kind: "finance",
+    body: "Ручное ТО",
+    private: true,
+    vehicle: car.id,
+    folder: "Замена масла",
+    service: true,
+    minor: 0,
+    currency: "GEL",
+    mileage: 92000,
+    intervalKm: 5000,
+    date: "2026-09-01",
+  });
+  assert.match(await ask("Подтверждаю"), /изменились/u);
+  assert.match(await ask(next), /103000 км/u);
+  const { book, bookVersion } = await post("life/garage");
+  await post("life/book", {
+    key: id(),
+    version: bookVersion,
+    value: {
+      ...book,
+      out: book.out.filter((c: string) => c !== "Замена масла"),
+    },
+  });
+  assert.match(await ask("Подтверждаю"), /изменились/u);
+  assert.match(await ask(next), /Нет категории/u);
+  assert.equal((await list()).length, 2);
+});
 test("current balances come straight from Finances, including Telegram-style follow-ups", async () => {
   const calls: Parameters<Dialogue>[0][] = [];
   const memory = new Memory(new Local(), {

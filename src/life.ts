@@ -1,5 +1,12 @@
 import { z } from "zod";
 import {
+  planVehicle,
+  vehicleRequest,
+  vehicleFollowup,
+  serviceTiming,
+  type VehicleProposal,
+} from "./vehicle-expense.js";
+import {
   journalRequest,
   undoRequest,
   undoTarget,
@@ -547,6 +554,110 @@ async function recordFinanceDrafts(
   return head + lines.join("\n") + (balanceText ? "\n" + balanceText : "");
 }
 
+// Garage history, spending and the next service all derive from one private
+// finance record. A retried confirmation checks the same record by key.
+async function recordVehicle(
+  m: Memory,
+  p: VehicleProposal,
+  key: string,
+  origin: Origin,
+  today: string,
+  rules: Awaited<ReturnType<typeof personalRules>>,
+  t: (ru: string, en: string, ka: string) => string,
+) {
+  const stale = t(
+    "Не удалось подтвердить запись. Проверьте историю машины и счёт перед повтором.",
+    "Could not verify. Check Garage and Finances before retrying.",
+    "შეამოწმეთ ავტოფარეხი და ფინანსები.",
+  );
+  const read = async () =>
+    (
+      await m.rows(
+        "SELECT id,body,meta,private,active FROM messages WHERE owner_id='local' AND external_id=?",
+        "item." + key,
+      )
+    )[0];
+  const body = p.folder + " · " + p.label;
+  const meta = {
+    kind: "finance",
+    wallet: p.wallet,
+    minor: p.minor,
+    currency: p.currency,
+    folder: p.folder,
+    vehicle: p.vehicle,
+    date: p.date,
+    ...(p.service ? { service: true } : {}),
+    ...(p.mileage != null ? { mileage: p.mileage } : {}),
+    ...(p.intervalKm ? { intervalKm: p.intervalKm } : {}),
+    ...(p.intervalMonths ? { intervalMonths: p.intervalMonths } : {}),
+  };
+  let row = await read();
+  if (!row) {
+    const fresh = await planVehicle(m, p.source, today, rules, t, p.changes);
+    if (!fresh?.draft || JSON.stringify(fresh.draft) !== JSON.stringify(p))
+      return t(
+        "Данные изменились. Пришлите команду заново, чтобы сверить её перед записью.",
+        "Details changed. Repeat the request for a new preview.",
+        "მონაცემები შეიცვალა. გაიმეორეთ მოთხოვნა.",
+      );
+    try {
+      await life(m, "save", { key, body, private: true, ...meta }, undefined, {
+        origin,
+        financeAccess: true,
+        vehicleVersions: {
+          car: p.version,
+          book: p.book,
+          previous: p.previous,
+          service: p.service,
+        },
+      });
+    } catch (error) {
+      if (!(error instanceof Failure && error.code === 409)) throw error;
+    }
+    row = await read();
+  }
+  if (!row?.active || !row.private || row.body !== body) return stale;
+  const saved = format(row).meta;
+  if (
+    saved.origin?.chat !== origin.chat ||
+    Object.entries(meta).some(([k, v]) => saved[k] !== v) ||
+    saved.scheduled ||
+    saved.toWallet
+  )
+    return stale;
+  const after = await garage(m);
+  if (!after.book.assistantAccess) return stale;
+  const wallet = after.balances.find(
+    (b) => b.name === p.wallet && b.currency === p.currency,
+  );
+  const car = after.cars.find((c) => c.vehicle === p.vehicle);
+  if (
+    !wallet ||
+    !car ||
+    ((p.intervalKm || p.intervalMonths) &&
+      !car.maintenance.some((s) => s.id === row.id))
+  )
+    return stale;
+  return [
+    t(
+      "✅ Записал в гараж и финансы",
+      "✅ Saved in Garage and Finances",
+      "✅ ჩაიწერა ავტოფარეხსა და ფინანსებში",
+    ),
+    "🚗 " + body + " · " + p.date,
+    "💸 −" + (-p.minor / 100).toFixed(2) + " " + p.currency + " · " + p.wallet,
+    "💵 " +
+      t("Остаток", "Balance", "ნაშთი") +
+      " · " +
+      (wallet.balance / 100).toFixed(2) +
+      " " +
+      p.currency,
+    serviceTiming(p, t),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   const { thread, key, query, zone, retry } = z
     .strictObject({
@@ -578,7 +689,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     financialPermission(m),
     personalRules(m),
     m.rows(
-      "SELECT m.id,m.created,json_extract(m.meta,'$.account') AS account,json_extract(m.meta,'$.proposalZone') AS proposalZone,json_extract(m.meta,'$.proposal') AS proposal,json_extract(m.meta,'$.topic') AS topic,substr(m.body,1,750) AS body,json_extract(m.meta,'$.kind') AS kind,json_extract(m.meta,'$.financialContext') AS finance,json_extract(m.meta,'$.grounded') AS grounded,json_extract(m.meta,'$.webTurn') AS webTurn,json_extract(m.meta,'$.protectedLife') AS protectedLife,json_extract(m.meta,'$.memoryProject') AS project,p.body AS prompt FROM messages m LEFT JOIN messages p ON p.id=json_extract(m.meta,'$.parent') AND p.active=1 AND json_extract(p.meta,'$.thread')=json_extract(m.meta,'$.thread') WHERE m.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind') IN ('user','assistant') AND m.external_id<>? ORDER BY coalesce(p.rowid,m.rowid) DESC,m.rowid DESC LIMIT 12",
+      "SELECT m.id,m.created,json_extract(m.meta,'$.vehicleInput') AS vehicleInput,json_extract(m.meta,'$.account') AS account,json_extract(m.meta,'$.proposalZone') AS proposalZone,json_extract(m.meta,'$.proposal') AS proposal,json_extract(m.meta,'$.topic') AS topic,substr(m.body,1,750) AS body,json_extract(m.meta,'$.kind') AS kind,json_extract(m.meta,'$.financialContext') AS finance,json_extract(m.meta,'$.grounded') AS grounded,json_extract(m.meta,'$.webTurn') AS webTurn,json_extract(m.meta,'$.protectedLife') AS protectedLife,json_extract(m.meta,'$.memoryProject') AS project,p.body AS prompt FROM messages m LEFT JOIN messages p ON p.id=json_extract(m.meta,'$.parent') AND p.active=1 AND json_extract(p.meta,'$.thread')=json_extract(m.meta,'$.thread') WHERE m.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind') IN ('user','assistant') AND m.external_id<>? ORDER BY coalesce(p.rowid,m.rowid) DESC,m.rowid DESC LIMIT 12",
       thread,
       ext,
     ),
@@ -613,7 +724,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       ? proposalSchema.safeParse(JSON.parse(String(last.proposal))).data
       : undefined;
   const correction =
-    pending?.kind === "finance"
+    pending?.kind === "finance" || pending?.kind === "vehicle"
       ? /^(?:(?:нет|поправка|no)[, ]+)?(сумма|категория|сч[её]т|amount|category|account|თანხა|კატეგორია|ანგარიში)[: ]+([^?？\n]{1,80})$/iu.exec(
           query,
         )
@@ -634,7 +745,46 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       query,
     );
   const directBalance = aliasRead || asksCurrentBalance(query, !!last?.finance);
+  const localZone = savedPrefs?.zone ?? zone ?? "Asia/Tbilisi";
+  const requestTime = prior?.created
+    ? Date.parse(String(prior.created))
+    : m.now();
+  const nowLocal = localClock(requestTime, localZone);
+  const vehicleText =
+    recent &&
+    vehicleFollowup(query) &&
+    (last.topic === "vehicle-mileage" || pending?.kind === "vehicle")
+      ? (pending?.kind === "vehicle"
+          ? pending.source
+          : String(last.vehicleInput ?? last.prompt)) +
+        " " +
+        query
+      : query;
+  const vehicleIntent =
+    !note &&
+    !createReminder &&
+    !ruleCommand &&
+    !rememberRequest(query) &&
+    !scenario &&
+    !/заметк|блокнот|\bnote\b|ჩანაწერ/iu.test(query) &&
+    vehicleRequest(vehicleText);
+  const vehicle =
+    vehicleIntent && financeAllowed
+      ? await planVehicle(
+          m,
+          vehicleText,
+          nowLocal.slice(0, 10),
+          rules,
+          localized,
+          pending?.kind === "vehicle" && vehicleText !== query
+            ? pending.changes
+            : undefined,
+        )
+      : undefined;
+  const vehicleTurn =
+    !!vehicle || !!(vehicleIntent && vehicleIntent.specific && !financeAllowed);
   const control = !!(
+    vehicleTurn ||
     correction ||
     ruleCommand ||
     journal ||
@@ -665,11 +815,6 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   );
   const confirm = confirmAction.test(query);
   const cancel = cancelAction.test(query) && !!last?.proposal;
-  const requestTime = prior?.created
-    ? Date.parse(String(prior.created))
-    : m.now();
-  const localZone = savedPrefs?.zone ?? zone ?? "Asia/Tbilisi";
-  const nowLocal = localClock(requestTime, localZone);
   const previous = last?.finance
     ? "finances"
     : (last?.topic ??
@@ -736,6 +881,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     knownFinance || balanceQuestion || route.intent === "finances";
   const inferredEntry = route.intent === "income" || route.intent === "expense";
   const financialTurn =
+    vehicleTurn ||
     !!correction ||
     !!scenario ||
     commitEstimate ||
@@ -826,6 +972,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         parent: user.id,
         refs: [],
         protectedLife: true,
+        ...(topic === "vehicle-mileage" ? { vehicleInput: vehicleText } : {}),
         ...(account ? { account } : {}),
         ...(topic ? { topic } : {}),
         ...(financialTurn ? { financialContext: true } : {}),
@@ -847,6 +994,14 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     "Reply “Confirm” or “Cancel” within 10 minutes.",
     "10 წუთში მომწერეთ „ვადასტურებ“ ან „გაუქმება“.",
   );
+  if (vehicleTurn) {
+    if (!vehicle) return receipt(noFinance);
+    return receipt(
+      vehicle.message + (vehicle.draft ? "\n" + decision : ""),
+      vehicle.draft,
+      vehicle.follow ? "vehicle-mileage" : "vehicle",
+    );
+  }
   if (ruleCommand)
     return receipt(
       await applyPersonalCommand(
@@ -918,6 +1073,29 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       { kind: "finance", draft },
       "finances",
     );
+  if (correction && pending?.kind === "vehicle") {
+    if (!financeAllowed) return receipt(noFinance);
+    const [, field, raw] = correction;
+    const value = raw.trim().replace(/[.!]$/u, "");
+    const changes = { ...pending.changes };
+    if (/сумма|amount|თანხა/iu.test(field)) {
+      if (!/^\d+(?:[.,]\d{1,2})?$/u.test(value)) return receipt(clarify);
+      changes.minor = -Math.round(Number(value.replace(",", ".")) * 100);
+    } else if (/сч[её]т|account|ანგარიში/iu.test(field)) {
+      changes.account = value;
+    } else return receipt(clarify);
+    const revised = await planVehicle(
+      m,
+      pending.source,
+      nowLocal.slice(0, 10),
+      rules,
+      localized,
+      changes,
+    );
+    if (!revised?.draft || revised.draft.vehicle !== pending.vehicle)
+      return receipt(clarify);
+    return receipt(revised.message + "\n" + decision, revised.draft, "vehicle");
+  }
   if (correction && pending?.kind === "finance") {
     if (!financeAllowed) return receipt(noFinance);
     const { book, balances } = await garage(m);
@@ -972,6 +1150,22 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       );
     }
     const itemKey = await actionKey(String(last.id), "confirmed", 0);
+    if (proposal.kind === "vehicle") {
+      if (!financeAllowed) return receipt(noFinance);
+      return receipt(
+        await recordVehicle(
+          m,
+          proposal,
+          itemKey,
+          origin(),
+          nowLocal.slice(0, 10),
+          rules,
+          localized,
+        ),
+        undefined,
+        "vehicle",
+      );
+    }
     if (proposal.kind === "finance") {
       if (!financeAllowed) return receipt(noFinance);
       const { book, balances } = await garage(m);
@@ -1195,6 +1389,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       if (
         !checked.success ||
         checked.data.kind === "finance" ||
+        checked.data.kind === "vehicle" ||
         checked.data.kind === "undo"
       )
         return receipt(clarify);
@@ -1961,7 +2156,17 @@ export async function life(
   path: string,
   data: unknown,
   respond?: Dialogue,
-  writeGuard?: { financeAccess?: boolean; chatItem?: boolean; origin?: Origin },
+  writeGuard?: {
+    financeAccess?: boolean;
+    chatItem?: boolean;
+    origin?: Origin;
+    vehicleVersions?: {
+      car: string;
+      book: string;
+      previous: string | null;
+      service: boolean;
+    };
+  },
 ) {
   switch (path) {
     case "photo": {

@@ -689,6 +689,31 @@ try {
       .balance,
     11500,
   );
+  const serviceText =
+    "Поменял масло в Синтетика за 25 лари с BOG, пробег 1500 км, через 5000 км";
+  assert.match((await fromTelegram(serviceText, 510)).text, /6500 км/u);
+  assert.match((await fromTelegram("Подтверждаю", 511)).text, /90\.00 GEL/u);
+  assert.deepEqual(await fromTelegram("Подтверждаю", 511), { ok: true });
+  const linked = await call("life/list", {
+    section: "finance",
+    filter: { vehicle: car.id, wallet: "BOG" },
+  });
+  assert.equal(linked.items.length, 1);
+  assert.equal(linked.items[0].meta.minor, -2500);
+  assert.ok(
+    linked.cars[0].maintenance.some(
+      (r) => r.targetMileage === 6500 && r.id === linked.items[0].id,
+    ),
+  );
+  assert.match(
+    (await fromTelegram("Отмени последний расход", 512)).text,
+    /Замена масла/u,
+  );
+  assert.match((await fromTelegram("Подтверждаю", 513)).text, /отменено/u);
+  const reverted = await call("life/garage", {});
+  assert.equal(reverted.balances.find((b) => b.name === "BOG").balance, 11500);
+  assert.equal(reverted.cars[0].maintenance.length, 1);
+  assert.equal(reverted.cars[0].odometer, 1400);
   await call("life/delete", { id: onSite.items[0].id });
   const added = await call("life/talk", {
     key: crypto.randomUUID(),
