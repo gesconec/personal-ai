@@ -732,6 +732,23 @@ try {
       .balance,
     11500,
   );
+  assert.match((await fromTelegram("Сколько мне лет?", 516)).text, /Уточните/u);
+  assert.match(
+    (await fromTelegram("Я родился 15.05.1995", 517)).text,
+    /Запомнил/u,
+  );
+  const birthday = await call("life/talk", {
+    thread: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    query: "Когда я родился?",
+  });
+  const [savedBirth] = await call("life/versions", { id: birthday.id });
+  assert.match(savedBirth.body, /15\.05\.1995/u);
+  assert.equal(savedBirth.meta.protectedLife, true);
+  assert.match(
+    (await fromTelegram("Сколько мне лет ?", 518)).text,
+    /Вам \d+ (?:год|года|лет)/u,
+  );
   await call("life/delete", { id: onSite.items[0].id });
   const added = await call("life/talk", {
     key: crypto.randomUUID(),

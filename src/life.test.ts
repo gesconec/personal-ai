@@ -1173,6 +1173,135 @@ test("current analysis leaves general questions and historical requests to exist
     "forecast",
   );
 });
+
+test("legacy private birthday survives 39 intervening messages and a different chat without indexing or model calls", async () => {
+  let now = Date.UTC(2026, 11, 30, 10);
+  const m = new Memory(
+    new Local(),
+    {
+      classifyIntent: async () => {
+        throw new Error("no classifier expected");
+      },
+    },
+    () => now,
+  );
+  const thread = id();
+  const { post } = client(m);
+  const legacy = async (body: string) =>
+    m.save(
+      { body, key: "chat." + id(), private: true },
+      null,
+      JSON.stringify({ thread, kind: "user" }),
+    );
+  await legacy("Сколько мне лет ?");
+  const birth = await legacy("Я родился 15.05.1995");
+  await legacy("Мой брат родился 01.01.2010");
+  await legacy("Представь, я родился 02.01.1990");
+  for (let n = 0; n < 37; n++) await legacy("Пример " + n);
+  const ask = async (query: string, t = thread) => {
+    const answer = await post("life/talk", { key: id(), thread: t, query });
+    const record = (await post("life/versions", { id: answer.id }))[0];
+    assert.equal(record.meta.protectedLife, true);
+    return record.body;
+  };
+  now = Date.UTC(2027, 0, 1);
+  assert.match(await ask("Сколько мне лет?"), /31 год/u);
+  now = Date.UTC(2027, 4, 14, 19, 59);
+  assert.match(await ask("А сколько мне лет сейчас?", id()), /31 год/u);
+  now += 60000;
+  assert.match(await ask("сколько мне лет ?", id()), /32 года/u);
+  assert.match(await ask("Когда у меня день рождения?"), /15\.05\.1995/u);
+  assert.equal(
+    (await m.rows("SELECT id FROM terms WHERE id=?", birth.id)).length,
+    0,
+  );
+  assert.equal(
+    (await post("life/list", { section: "memory" })).items.length,
+    0,
+  );
+  await post("life/delete", { id: birth.id });
+  assert.match(await ask("Сколько мне лет?"), /Уточните/u);
+});
+test("owner birthday is local, verified, correctable, revocable and never inferred from unrelated dates", async () => {
+  let now = Date.UTC(2026, 11, 30, 10);
+  let calls = 0;
+  const inputs: string[] = [];
+  const m = new Memory(
+    new Local(),
+    {
+      classifyIntent: async () => {
+        calls++;
+        return { intent: "chat" };
+      },
+      respond: async (input) => {
+        inputs.push(JSON.stringify(input));
+        return { answer: "Обычный ответ", ids: [] };
+      },
+    },
+    () => now,
+  );
+  const { post } = client(m);
+  const thread = id();
+  const ask = async (query: string, t = thread, key = id()) => {
+    const reply = await post("life/talk", { key, thread: t, query });
+    return String((await post("life/versions", { id: reply.id }))[0].body);
+  };
+  assert.match(await ask("Сколько мне лет?"), /Уточните/u);
+  const key = id();
+  const answer = await ask("Я родился 31.12.1995", thread, key);
+  assert.match(answer, /Запомнил.*31\.12\.1995[\s\S]*30 лет/u);
+  assert.equal(await ask("Я родился 31.12.1995", thread, key), answer);
+  assert.match(await ask("Я родился 31.02.2020"), /Не сохранил/u);
+  assert.match(await ask("Я родился 01.01.2099"), /Не сохранил/u);
+  assert.match(await ask("Какой у меня возраст?", id()), /30 лет/u);
+  now += 86400000;
+  assert.match(await ask("How old am I?", id()), /31 год/u);
+  assert.match(await ask("რამდენი წლის ვარ?", id()), /31 год/u);
+  assert.equal(calls, 0);
+  assert.equal(inputs.length, 0);
+  await ask("Объясни, как устроена радуга");
+  assert.doesNotMatch(inputs.at(-1)!, /1995|31 год|2099/u);
+  await ask("Моя дочь родилась 12.09.2020");
+  await ask("Если бы я родился 01.08.1988");
+  await ask("Я родился 24.02.1999?");
+  assert.match(await ask("Когда я родился?"), /31\.12\.1995/u);
+  assert.match(
+    await ask("Исправь мою дату рождения на 29 февраля 2004"),
+    /Запомнил.*29\.02\.2004/u,
+  );
+  assert.match(await ask("Моя дата рождения?", id()), /29\.02\.2004/u);
+  assert.match(await ask("Забудь мою дату рождения"), /Больше не использую/u);
+  assert.match(await ask("Мой возраст?", id()), /Уточните/u);
+  assert.equal(
+    (
+      await m.rows(
+        "SELECT id FROM messages WHERE json_extract(meta,'$.ownerBirthday') IS NOT NULL AND private=0",
+      )
+    ).length,
+    0,
+  );
+});
+test("a bare date requires a fresh same-thread birthday prompt and never overwrites an existing date", async () => {
+  const { ask, thread, advance } = await concierge();
+  await ask("Сколько мне лет?");
+  await ask("2001-04-15", id());
+  advance(601000);
+  await ask("1998-10-10", thread);
+  assert.match(await ask("Сколько мне лет?", thread), /Уточните/u);
+  assert.match(await ask("15.02.1998"), /Запомнил.*15\.02\.1998/u);
+  await ask("03.03.2000");
+  assert.match(await ask("Сколько мне лет?", id()), /28 лет/u);
+  assert.match(
+    await ask("Remember: I was born on April 12, 2000"),
+    /12\.04\.2000/u,
+  );
+  assert.match(await ask("მე დავიბადე 2001 წლის 23 მაისს"), /23\.05\.2001/u);
+  assert.match(
+    await ask("Запомни, что моя дата рождения 18.06.2000"),
+    /18\.06\.2000/u,
+  );
+  assert.match(await ask("Какая у меня дата рождения?", id()), /18\.06\.2000/u);
+});
 test("current balances come straight from Finances, including Telegram-style follow-ups", async () => {
   const calls: Parameters<Dialogue>[0][] = [];
   const memory = new Memory(new Local(), {

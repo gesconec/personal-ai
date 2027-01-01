@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { birthdayRequest, birthdayAnswer } from "./owner-birthday.js";
 import { analytics, analyticsRequest, analyticsAnswer } from "./analytics.js";
 import {
   planVehicle,
@@ -751,6 +752,11 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     ? Date.parse(String(prior.created))
     : m.now();
   const nowLocal = localClock(requestTime, localZone);
+  const birth = birthdayRequest(
+    query,
+    nowLocal.slice(0, 10),
+    !!recent && last.topic === "birth-needed",
+  );
   const analysis =
     !note &&
     !createReminder &&
@@ -796,6 +802,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   const vehicleTurn =
     !!vehicle || !!(vehicleIntent && vehicleIntent.specific && !financeAllowed);
   const control = !!(
+    birth ||
     analysis ||
     vehicleTurn ||
     correction ||
@@ -957,6 +964,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           thread,
           kind: "user",
           ...(control ? { protectedLife: true } : {}),
+          ...(birth && "value" in birth ? { ownerBirthday: birth.value } : {}),
           ...(confirm && last?.proposal ? { accepted: last.id } : {}),
           ...(route.intent !== "chat" ? { route } : {}),
           ...(financialTurn ? { financialContext: true } : {}),
@@ -1008,6 +1016,16 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     "Reply “Confirm” or “Cancel” within 10 minutes.",
     "10 წუთში მომწერეთ „ვადასტურებ“ ან „გაუქმება“.",
   );
+  if (birth) {
+    const answer = await birthdayAnswer(
+      m,
+      birth,
+      nowLocal.slice(0, 10),
+      String(user.id),
+      localized,
+    );
+    return receipt(answer.body, undefined, answer.topic);
+  }
   if (analysis) {
     const report = financeAllowed
       ? await analytics(m, nowLocal.slice(0, 10), {
