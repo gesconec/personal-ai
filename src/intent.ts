@@ -49,6 +49,11 @@ export const intentPrompt = [
 ].join(" ");
 
 export const proposalSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("undo"),
+    id: z.uuid(),
+    finance: z.boolean(),
+  }),
   z.strictObject({ kind: z.literal("finance"), draft: financeActionDraft }),
   z.strictObject({
     kind: z.literal("note"),

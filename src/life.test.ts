@@ -516,7 +516,11 @@ test("inferred schedule, notebook, private boundaries and classifier failure", a
   const tomorrow = await ask("А завтра?");
   assert.match(tomorrow, /17:30.*брифинг/u);
   assert.doesNotMatch(tomorrow, /Скрыто/u);
-  assert.deepEqual(observed, ["agenda", "agenda"]);
+  // The short date follow-up stays on the known schedule without another model call.
+  assert.deepEqual(observed, ["agenda"]);
+  assert.match(await ask("А послезавтра?"), /2026-09-03/u);
+  assert.match(await ask("Tomorrow?"), /17:30.*брифинг/u);
+  assert.match(await ask("და ზეგ?"), /2026-09-03/u);
   await ask("Запиши в блокнот Бумага 42");
   assert.match(await ask("Подтверждаю"), /Бумага 42/u);
   assert.equal((await post("life/list", { section: "note" })).items.length, 2);
@@ -533,6 +537,240 @@ test("inferred schedule, notebook, private boundaries and classifier failure", a
   assert.equal((await post("life/list", { section: "note" })).items.length, 2);
 });
 
+async function concierge() {
+  let now = Date.UTC(2026, 8, 1, 10);
+  const calls: string[] = [];
+  const m = new Memory(
+    new Local(),
+    {
+      respond: async (input, read) => {
+        calls.push(JSON.stringify(input));
+        if (input.query.includes("машины"))
+          return {
+            answer: JSON.stringify(await read!("garage")),
+            usedLife: true,
+            ids: [],
+          };
+        return { answer: "Ответ", ids: [] };
+      },
+    },
+    () => now,
+  );
+  const { post } = client(m),
+    thread = id();
+  const value = {
+    ...(await post("life/garage")).book,
+    assistantAccess: true,
+    openings: [
+      { name: "BOG", currency: "GEL", opening: 150000 },
+      { name: "TBC", currency: "USD", opening: 8700 },
+    ],
+  };
+  const book = await post("life/book", { key: id(), version: null, value });
+  const ask = async (query: string, t = thread, key = id()) => {
+    const reply = await post("life/talk", { thread: t, key, query });
+    return String((await post("life/versions", { id: reply.id }))[0].body);
+  };
+  const list = async (section = "finance") =>
+    (await post("life/list", { section })).items;
+  return {
+    m,
+    ask,
+    post,
+    thread,
+    list,
+    calls,
+    advance: (ms: number) => {
+      now += ms;
+    },
+    deny: () =>
+      post("life/book", {
+        key: id(),
+        version: book.id,
+        value: { ...value, assistantAccess: false },
+      }),
+  };
+}
+test("estimates stay hypothetical across turns, re-read balances, confirm once and undo only on approval", async () => {
+  const { ask, list, thread, calls } = await concierge();
+  assert.match(await ask("Сколько у меня на BOG?"), /1500\.00 GEL/u);
+  assert.match(await ask("А если потрачу 300?"), /1200\.00 GEL/u);
+  assert.match(await ask("А если 250,50?"), /1249\.50 GEL/u);
+  assert.match(
+    await ask("Ладно, запиши расход."),
+    /250\.50 GEL.*BOG[\s\S]*Подтверждаю/u,
+  );
+  assert.equal((await list()).length, 0);
+  assert.match(await ask("Подтверждаю", id()), /Нет активной/u);
+  const key = id();
+  const reply = await ask("Подтверждаю", thread, key);
+  assert.match(reply, /1249\.50 GEL/u);
+  assert.equal(await ask("Подтверждаю", thread, key), reply);
+  assert.equal((await list()).length, 1);
+  assert.match(await ask("Журнал действий"), /250\.50 GEL/u);
+  assert.doesNotMatch(await ask("Отмени последнее действие", id()), /250\.50/u);
+  assert.match(await ask("Отмени последний доход"), /Ничего/u);
+  assert.match(await ask("Отмени последний расход"), /250\.50 GEL/u);
+  await ask("Отмена");
+  assert.equal((await list()).length, 1);
+  assert.match(await ask("Отмени последнюю операцию"), /Подтверждаю/u);
+  const undo = id();
+  assert.match(await ask("Подтверждаю", thread, undo), /отменено/u);
+  assert.match(await ask("Подтверждаю", thread, undo), /отменено/u);
+  assert.equal((await list()).length, 0);
+  assert.match(await ask("Журнал действий"), /Отменено/u);
+  assert.match(await ask("Сколько на BOG?"), /1500\.00 GEL/u);
+  assert.equal(calls.length, 0);
+});
+test("account scope expires, respects amount, denomination and current permission", async () => {
+  const { ask, list, advance, deny } = await concierge();
+  await ask("Сколько на BOG?");
+  assert.match(await ask("What if I spend 100?"), /1400\.00 GEL/u);
+  assert.match(await ask("А если потрачу 20 USD?"), /Уточните/u);
+  assert.match(await ask("Запиши расход"), /Уточните/u);
+  await ask("Сколько на BOG?");
+  advance(601000);
+  assert.match(await ask("А если потрачу 300?"), /Уточните/u);
+  assert.match(await ask("А если потрачу 20 с TBC?"), /67\.00 USD/u);
+  await ask("Запиши расход");
+  await ask("Сколько на BOG?");
+  await ask("Подтверждаю");
+  assert.equal((await list()).length, 0);
+  await ask("Добавь 15 лари в бог");
+  assert.equal((await list()).length, 1);
+  assert.match(await ask("Undo last action"), /15\.00 GEL/u);
+  await deny();
+  assert.match(await ask("Подтверждаю"), /Доступ ассистента/u);
+  assert.doesNotMatch(await ask("Журнал действий"), /BOG|15\.00/u);
+  assert.doesNotMatch(await ask("А если потрачу 10 с BOG?"), /1515|1505/u);
+  assert.equal((await list()).length, 1);
+});
+test("undo skips edited private notes, different chats, groups and overdue reminders", async () => {
+  const { ask, list, post, advance, m } = await concierge();
+  await ask("Добавь заметку: Синяя папка");
+  await ask("Подтверждаю");
+  const [note] = await list("note");
+  assert.match(await ask("Отмени последнюю заметку"), /Синяя папка/u);
+  await post("life/save", {
+    key: id(),
+    kind: "note",
+    private: true,
+    body: "Обновлено",
+    revision: note.id,
+  });
+  assert.match(await ask("Подтверждаю"), /Не отменил/u);
+  assert.equal((await list("note"))[0].body, "Обновлено");
+  await ask("Напомни через 5 минут забрать груз");
+  assert.ok(await nextReminderAt(m));
+  assert.match(await ask("Отмени последнее напоминание"), /Подтверждаю/u);
+  advance(301000);
+  assert.match(await ask("Подтверждаю"), /Не отменил/u);
+  assert.ok(await nextReminderAt(m));
+  await ask("Добавь 10 лари на BOG и 20 долларов на TBC");
+  assert.equal((await list()).length, 2);
+  assert.match(await ask("Отмени последнее действие"), /Ничего/u);
+});
+test("personal vocabulary is private, correctable and never posts an inferred amount silently", async () => {
+  const { ask, list, calls, post, deny } = await concierge();
+  assert.match(await ask("Запомни: рыжий — это счёт BOG"), /Запомнил/u);
+  assert.match(await ask("Запомни: такси — категория Транспорт"), /Запомнил/u);
+  assert.match(await ask("Запомни: отвечай подробно"), /подробно/u);
+  assert.match(await ask("Сколько на рыжий?", id()), /1500\.00 GEL/u);
+  assert.match(
+    await ask("Спиши 12 лари с рыжий за такси"),
+    /12\.00 GEL.*BOG.*Транспорт/u,
+  );
+  assert.equal((await list()).length, 0);
+  await ask("Подтверждаю");
+  const [entry] = await list();
+  assert.equal(entry.meta.folder, "Транспорт");
+  assert.equal(entry.meta.wallet, "BOG");
+  assert.equal(entry.meta.minor, -1200);
+  await ask("Запомни: рыжий — счёт TBC");
+  assert.match(await ask("Баланс рыжий"), /87\.00 USD/u);
+  assert.match(await ask("Покажи мои предпочтения"), /рыжий → счёт TBC/u);
+  await ask("Забудь правило рыжий");
+  assert.doesNotMatch(await ask("Мои правила"), /рыжий/u);
+  await ask("Объясни радугу");
+  assert.match(calls.at(-1)!, /detailed explanations/u);
+  assert.doesNotMatch(calls.at(-1)!, /рыжий|Транспорт|такси|1500/u);
+  for (const body of ["Лотос", "Сапфир"])
+    await post("life/save", { key: id(), private: true, kind: "car", body });
+  await ask("Запомни: моя основная машина — Лотос");
+  const car = await ask("Какой пробег моей машины?");
+  assert.match(car, /Лотос/u);
+  assert.doesNotMatch(car, /Сапфир/u);
+  await deny();
+  assert.doesNotMatch(await ask("Мои правила"), /Транспорт/u);
+  assert.equal((await list("memory")).length, 0);
+});
+
+test("preview learns only consistent active labels; corrections replace the proposal, never the posted past", async () => {
+  const { ask, list, post } = await concierge();
+  await ask("Запомни: апельсин — счёт BOG");
+  const payload = {
+    kind: "finance",
+    wallet: "BOG",
+    private: true,
+    date: "2026-08-08",
+    body: "Кофейня",
+    currency: "GEL",
+    minor: -500,
+    folder: "Кафе и рестораны",
+  };
+  for (let i = 0; i < 2; i++)
+    await post("life/save", { ...payload, key: id() });
+  const query = "Спиши 15 лари с апельсин за кофейня";
+  assert.match(await ask(query), /Кафе и рестораны/u);
+  assert.match(await ask("Нет, сумма 11,25"), /11\.25 GEL.*Кафе/u);
+  assert.match(await ask("Категория Продукты"), /11\.25 GEL.*Продукты/u);
+  assert.equal((await list()).length, 2);
+  assert.match(await ask("Подтверждаю"), /11\.25 GEL.*Продукты/u);
+  const entries = await list();
+  assert.equal(entries.length, 3);
+  assert.equal(entries[0].meta.minor, -1125);
+  assert.equal(entries[0].meta.folder, "Продукты");
+  await post("life/save", { ...payload, key: id(), folder: "Продукты" });
+  assert.doesNotMatch(await ask(query), /Кафе и рестораны/u);
+  await ask("Счёт TBC");
+  await ask("Подтверждаю");
+  assert.equal((await list()).length, 4);
+});
+
+test("new actions can be cancelled before a reminder is due without affecting other records", async () => {
+  const { ask, m, list, advance } = await concierge();
+  await ask("Напомни через 10 минут открыть дверь");
+  assert.ok(await nextReminderAt(m));
+  await ask("Отмени последнее действие");
+  assert.match(await ask("Confirm"), /отменено/u);
+  assert.equal(await nextReminderAt(m), null);
+  await ask("Добавь заметку: Маяк");
+  await ask("Подтверждаю");
+  await ask("Отмени последнюю заметку");
+  advance(601000);
+  await ask("Подтверждаю");
+  assert.equal((await list("note")).length, 1);
+  await ask("გააუქმე ბოლო მოქმედება");
+  await ask("ვადასტურებ");
+  assert.equal((await list("note")).length, 0);
+  assert.match(await ask("Сколько на BOG?"), /1500\.00/u);
+  assert.match(await ask("თუ დავხარჯავ 200?"), /1300\.00/u);
+  assert.equal((await list()).length, 0);
+});
+test("a repeated manual send needs confirmation, but an idempotent retry replays the receipt", async () => {
+  const { ask, list, thread, advance } = await concierge();
+  const cmd = "Добавь 15 лари в бог";
+  const key = id();
+  const receipt = await ask(cmd, thread, key);
+  assert.match(receipt, /1515\.00/u);
+  assert.equal(await ask(cmd, thread, key), receipt);
+  assert.match(await ask(cmd), /Повторить/u);
+  assert.equal((await list()).length, 1);
+  assert.match(await ask("Подтверждаю"), /1530\.00/u);
+  advance(121000);
+  assert.match(await ask(cmd), /1545\.00/u);
+  assert.equal((await list()).length, 3);
+});
 test("current balances come straight from Finances, including Telegram-style follow-ups", async () => {
   const calls: Parameters<Dialogue>[0][] = [];
   const memory = new Memory(new Local(), {

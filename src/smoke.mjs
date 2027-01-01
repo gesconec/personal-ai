@@ -663,6 +663,32 @@ try {
   assert.equal(onSite.items.length, 1);
   assert.equal(onSite.items[0].meta.minor, 1500);
   assert.equal(onSite.balances.find((b) => b.name === "BOG").balance, 11500);
+  assert.match(
+    (await fromTelegram("Сколько на BOG?", 502)).text,
+    /115\.00 GEL/u,
+  );
+  assert.match(
+    (await fromTelegram("А если потрачу 13?", 503)).text,
+    /102\.00 GEL/u,
+  );
+  assert.match(
+    (await fromTelegram("Ладно, запиши расход", 504)).text,
+    /Подтверждаю/u,
+  );
+  assert.match((await fromTelegram("Нет, сумма 12", 505)).text, /12\.00 GEL/u);
+  assert.match((await fromTelegram("Подтверждаю", 506)).text, /103\.00 GEL/u);
+  assert.deepEqual(await fromTelegram("Подтверждаю", 506), { ok: true });
+  assert.match(
+    (await fromTelegram("Отмени последний расход", 507)).text,
+    /12\.00 GEL/u,
+  );
+  assert.match((await fromTelegram("Подтверждаю", 508)).text, /отменено/u);
+  assert.match((await fromTelegram("Журнал действий", 509)).text, /Отменено/u);
+  assert.equal(
+    (await call("life/garage", {})).balances.find((b) => b.name === "BOG")
+      .balance,
+    11500,
+  );
   await call("life/delete", { id: onSite.items[0].id });
   const added = await call("life/talk", {
     key: crypto.randomUUID(),

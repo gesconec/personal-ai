@@ -217,6 +217,7 @@ const spokenAmount =
 
 export function financeActionRequest(query: string) {
   if (
+    /(?:^|\s)(?:if|თუ)(?!\p{L})/iu.test(query) ||
     /[?？]/u.test(query) ||
     /(?:^|[^\p{L}])(?:если|предположим|возможно|гипотетически|не надо|не нужно|не стоит|не хочу|what if|do not|don't|არ მინდა)(?!\p{L})/iu.test(
       query,
@@ -306,6 +307,54 @@ export function selectBalances(
 }
 
 type Account = { name: string; currency: string };
+export const accountContext = z.strictObject({
+  name: accountName,
+  currency: currencyCode,
+  expense: z.number().int().positive().max(1e12).optional(),
+});
+export const saveEstimate =
+  /^(?:(?:ладно|хорошо|ок|тогда|давай|всё|окей)[, ]+)*(?:запиши|внеси|добавь|оформи|зафиксируй) (?:этот |это как )?расход[!. ]*$|^(?:(?:ok|okay)[, ]+)?(?:record|save|add) (?:this |the |that )?expense[!. ]*$|^ჩაწერე (?:ეს )?ხარჯი[!. ]*$/iu;
+export function spendingScenario(
+  text: string,
+  previous?: z.infer<typeof accountContext>,
+) {
+  const full =
+    /^(?:(?:а |и )?(?:что (?:будет|останется),? |сколько останется,? )?если (?:я )?(?:потрачу|потратить|спишу|заплачу|потратим)|what if i (?:spend|pay)|how much (?:would i have left|will be left) if i spend|თუ დავხარჯავ)\s+(.+?)\s*[?？!.]*$/iu.exec(
+      text,
+    );
+  const short =
+    previous?.expense &&
+    /^(?:а (?:если )?(?:на )?|what about |და )(\d+(?:[.,]\d{1,2})?(?:\s*(?:лари|gel|usd|eur|рублей|₾|ლარი))?)\s*[?!.]*$/iu.exec(
+      text,
+    );
+  const input = full?.[1] || (short ? short[1] : undefined);
+  if (!input) return;
+  const amount = input.match(
+    /(?:^|\s|[₾$€])(\d+(?:[.,]\d{1,2})?)(?![\d.,])/u,
+  )?.[1];
+  const value = amount ? Number(amount.replace(",", ".")) : 0;
+  const minor = Math.round(value * 100);
+  const codes = currencyWords.filter(([re]) => re.test(input));
+  if (
+    !minor ||
+    minor > 1e12 ||
+    input.match(/\d+(?:[.,]\d+)?/gu)?.length !== 1 ||
+    codes.length > 1
+  )
+    return;
+  // Never silently fall back to a previous wallet when an unknown one is named.
+  let rest = input.replace(amount!, " ").trim();
+  if (codes.length) rest = rest.replace(codes[0][0], " ").trim();
+  rest = rest
+    .replace(/^(?:с карты|со сч[её]та|с|из|на|from|on)\s+/iu, "")
+    .trim();
+  return {
+    minor,
+    currency: codes[0]?.[1],
+    name: rest || previous?.name,
+    previousCurrency: rest ? undefined : previous?.currency,
+  };
+}
 // The model may suggest a direction, never invent a counterparty, account or amount.
 export function proposedEntry(
   query: string,
