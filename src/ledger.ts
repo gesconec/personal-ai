@@ -106,7 +106,56 @@ const posted = " AND coalesce(json_extract(meta,'$.scheduled'),0)=0";
 const cashflow =
   posted + " AND " + destination + " IS NULL AND " + amount + "<>0";
 
+// Current balances are a read of posted entries. Keep historical, analytical
+// and hypothetical questions on the full finance path.
+export function asksCurrentBalance(query: string, followup = false) {
+  const text = query
+    .toLowerCase()
+    .replaceAll("ё", "е")
+    .replace(/[?!.,？]+$/u, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (
+    /(?:вчера|был|будет|было|прошл|назад|период|истори|измен|сравни|потра|расход|доход|платеж|почему|если|нужно|надо|хватит|после|за |до |сколько сто|курс |\d|last |previous|yesterday|spent|before|after|would |if |was |გუშინ|წინა|დავხარჯ)/iu.test(
+      text,
+    )
+  )
+    return false;
+  if (
+    followup &&
+    bankIn(text) &&
+    /^(?:а |и |and |what about |და )?(?:на |в |по |in |on )?(?:бог|bog|тбс|тбц|tbc|თიბისი|ბოგ|bank of georgia|საქართველოს ბანკი)(?:-ზე)?$/iu.test(
+      text,
+    )
+  )
+    return true;
+  return (
+    /(?:^|\s)сколько(?: (?:сейчас|сегодня|всего|еще|у меня|денег|средств|осталось|есть|лежит|доступно|лари|долларов|евро)){0,7} (?:на|в) (?:(?:моих|моем|моей|всех|банковском|банковских|текущем) )*(?:счет(?:у|е|ах)|карт(?:е|ах)|кошельке|бог|тбс|тбц|bog|tbc|bank of georgia)(?!\p{L})/iu.test(
+      text,
+    ) ||
+    /^(?:а |и )?(?:скажи |покажи |проверь |какой |какие )?(?:мои |мой |у меня |текущий |общий )?(?:баланс(?:ы)?|остат(?:ок|ки))(?:$| (?:на |по |в |средств|денег|счет|карт|сейчас|сегодня|у меня|бог|bog|tbc|тбс))/iu.test(
+      text,
+    ) ||
+    /^(?:а )?сколько (?:сейчас |всего |у меня |осталось )*(?:денег|денег осталось|денег у меня|осталось денег|осталось у меня|у меня осталось)$/iu.test(
+      text,
+    ) ||
+    /^(?:what(?:'s| is| are) |show (?:me )?|check )?(?:(?:my|the|current|account|bank|card|wallet|bog|tbc) )*balances?\b|^how much (?:money )?(?:do i have |is (?:there )?)?(?:in|on) (?:my |the )?(?:bank )?(?:accounts?|card|wallet|bog|tbc)\b/iu.test(
+      text,
+    ) ||
+    /^(?:რამდენი|რა თანხა).{0,35}(?:ანგარიშზე|ანგარიშებზე|ბარათზე|ბოგზე|თიბისიზე)|^(?:მაჩვენე |ჩემი |რა არის )*(?:ბალანსი|ნაშთი)/iu.test(
+      text,
+    )
+  );
+}
+
 export function asksFinance(query: string) {
+  if (
+    asksCurrentBalance(query) ||
+    /сколько.{0,50}на (?:мо[её]м |моих )?сч[её]т(?:у|е|ах)(?!\p{L})/iu.test(
+      query,
+    )
+  )
+    return true;
   if (
     bankIn(query) &&
     /сколько (?:у меня |осталось |денег )?(?:на|в)|остаток|баланс|balance|ნაშთ/iu.test(
@@ -237,6 +286,24 @@ const mentions = (text: string, name: string) =>
     "(?:^|[^\\p{L}\\p{N}])" + escapeRegExp(name) + "(?:$|[^\\p{L}\\p{N}])",
     "iu",
   ).test(text);
+
+export function selectBalances(
+  query: string,
+  balances: Awaited<ReturnType<typeof garage>>["balances"],
+) {
+  const requestedBanks = banks.filter(([, re]) => re.test(query));
+  const named = balances.filter((b) => mentions(query, b.name));
+  const matches = requestedBanks.length
+    ? balances.filter((b) => requestedBanks.some(([, re]) => re.test(b.name)))
+    : named.length
+      ? named
+      : balances;
+  const currencies = currencyWords.filter(([re]) => re.test(query));
+  return matches.filter(
+    (b) =>
+      !currencies.length || currencies.some(([, code]) => b.currency === code),
+  );
+}
 
 type Account = { name: string; currency: string };
 export function accountOptions<T extends Account>(accounts: T[], name: string) {

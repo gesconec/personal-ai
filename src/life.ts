@@ -29,6 +29,7 @@ import {
 } from "./reminders.js";
 import {
   accountOptions,
+  asksCurrentBalance,
   asksFinance,
   bankIn,
   filters,
@@ -39,6 +40,7 @@ import {
   ledger,
   mentionsMoney,
   saveBook,
+  selectBalances,
   type FinanceActionDraft,
 } from "./ledger.js";
 import {
@@ -511,9 +513,11 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   const localized = (ru: string, en: string, ka: string) =>
     prefs.language === "ქართული" ? ka : prefs.language === "English" ? en : ru;
   const createReminder = reminderRequest(query);
-  const financeQuestion = asksFinance(query);
+  const balanceQuestion = asksCurrentBalance(query, !!conversation[0]?.finance);
+  const financeQuestion = balanceQuestion || asksFinance(query);
   const remember = rememberRequest(query);
-  const financeAction = !remember && financeActionRequest(query);
+  const financeAction =
+    !balanceQuestion && !remember && financeActionRequest(query);
   const money = mentionsMoney(query);
   const financialTurn = financeQuestion || financeAction || money;
   const explicitProject = namedProject(query);
@@ -850,14 +854,18 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         refs: [],
       }),
     );
-  const finances = financeQuestion
-    ? await financialContext(
-        m,
-        query,
-        savedPrefs?.zone ?? zone ?? "Asia/Tbilisi",
-      )
-    : null;
-  if (financeQuestion && !finances)
+  // Use the same balances as the site and check permission on that snapshot.
+  // A read should never require a provider call or rely on a previous reply.
+  const snapshot = balanceQuestion && financeAllowed ? await garage(m) : null;
+  const finances =
+    financeQuestion && !balanceQuestion
+      ? await financialContext(
+          m,
+          query,
+          savedPrefs?.zone ?? zone ?? "Asia/Tbilisi",
+        )
+      : null;
+  if (financeQuestion && !finances && !snapshot?.book.assistantAccess)
     return m.save(
       {
         key: ext + ".reply",
@@ -871,46 +879,60 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
       null,
       JSON.stringify({ thread, kind: "assistant", parent: user.id, refs: [] }),
     );
-  if (
-    finances &&
-    bank &&
-    /^(?:сколько (?:у меня )?(?:денег )?(?:на|в)|(?:покажи |какой )?(?:остаток|баланс)\s|(?:show )?(?:my )?balance\s)/iu.test(
-      query,
-    ) &&
-    !/вчера|был|прошл|назад|период|за |истори|измен|сравни|\d|last |previous/iu.test(
-      query,
-    )
-  ) {
-    const balances = finances.balances.filter(
-      (b) => typeof b.account === "string" && bankIn(b.account) === bank,
+  if (snapshot?.book.assistantAccess) {
+    const balances = selectBalances(query, snapshot.balances);
+    const lines = balances.map(
+      (b) =>
+        "💵 " +
+        (secret(b.name) ? localized("Счёт", "Account", "ანგარიში") : b.name) +
+        " · **" +
+        (b.balance / 100).toFixed(2) +
+        " " +
+        b.currency +
+        "**",
     );
-    if (balances.length)
-      return m.save(
-        {
-          key: ext + ".reply",
-          body: balances
-            .map(
-              (b) =>
-                "💵 " +
-                b.account +
-                " · **" +
-                b.balance +
-                " " +
-                b.currency +
-                "**",
-            )
-            .join("\n"),
-          private: true,
-        },
-        null,
-        JSON.stringify({
-          thread,
-          kind: "assistant",
-          parent: user.id,
-          financialContext: true,
-          refs: [],
-        }),
-      );
+    if (balances.length > 1) {
+      const totals = new Map<string, number>();
+      for (const b of balances)
+        totals.set(b.currency, (totals.get(b.currency) ?? 0) + b.balance);
+      if ([...totals.values()].every(Number.isSafeInteger))
+        lines.push(
+          "\n" +
+            localized("Итого", "Total", "ჯამი") +
+            " · **" +
+            Array.from(
+              totals,
+              ([currency, n]) => (n / 100).toFixed(2) + " " + currency,
+            ).join(" · ") +
+            "**",
+        );
+    }
+    const empty = snapshot.balances.length
+      ? localized(
+          "Не нашёл такой счёт или валюту в «Финансах».",
+          "No matching account or currency in Finances.",
+          "ანგარიში ან ვალუტა ვერ მოიძებნა.",
+        )
+      : localized(
+          "В «Финансах» пока нет счетов. Добавьте счёт, чтобы видеть остаток.",
+          "Add an account in Finances to see its balance.",
+          "ნაშთის სანახავად დაამატეთ ანგარიში ფინანსებში.",
+        );
+    return m.save(
+      {
+        key: ext + ".reply",
+        body: lines.join("\n") || empty,
+        private: true,
+      },
+      null,
+      JSON.stringify({
+        thread,
+        kind: "assistant",
+        parent: user.id,
+        financialContext: true,
+        refs: [],
+      }),
+    );
   }
   const lookupStarted = performance.now();
   const month = recalledMonth(query, requestTime);

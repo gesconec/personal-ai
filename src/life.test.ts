@@ -373,6 +373,94 @@ test("financial assistant access is opt-in and revocable without putting entries
   assert.equal(received.length, 2);
 });
 
+test("current balances come straight from Finances, including Telegram-style follow-ups", async () => {
+  const calls: Parameters<Dialogue>[0][] = [];
+  const memory = new Memory(new Local(), {
+    respond: async (input) => {
+      calls.push(input);
+      return { answer: "Аналитика", ids: [] };
+    },
+  });
+  const { post } = client(memory);
+  const thread = id();
+  async function ask(query: string) {
+    const reply = await post("life/talk", { query, thread, key: id() });
+    return (await post("life/versions", { id: reply.id }))[0].body;
+  }
+  const book = (await post("life/garage")).book;
+  assert.match(await ask("сколько на счету"), /Доступ ассистента/u);
+  const empty = await post("life/book", {
+    key: id(),
+    version: null,
+    value: { ...book, assistantAccess: true },
+  });
+  assert.match(await ask("Сколько на счёте?"), /нет счетов/u);
+  const value = {
+    ...book,
+    assistantAccess: true,
+    openings: [
+      { name: "BOG", currency: "GEL", opening: 10000 },
+      { name: "BOG", currency: "USD", opening: 2700 },
+      { name: "Копилка", currency: "GEL", opening: 1250 },
+    ],
+  };
+  const enabled = await post("life/book", {
+    key: id(),
+    version: empty.id,
+    value,
+  });
+  for (const q of [
+    "сколько на счету",
+    "Сколько сейчас на счёту?",
+    "Сколько у меня на счетах?",
+    "Сколько денег на моём счете?",
+    "Какой у меня баланс?",
+    "How much is in my account?",
+    "რამდენი მაქვს ანგარიშზე?",
+  ]) {
+    const body = await ask(q);
+    assert.match(body, /112\.50 GEL/u, q);
+    assert.match(body, /27\.00 USD/u, q);
+    assert.doesNotMatch(body, /139\.50/u);
+  }
+  await post("life/save", {
+    key: id(),
+    kind: "finance",
+    private: true,
+    body: "Проверка",
+    minor: -1550,
+    wallet: "BOG",
+    currency: "GEL",
+    date: "2026-11-11",
+  });
+  const bank = await ask("А на бог?");
+  assert.match(bank, /84\.50 GEL/u);
+  assert.doesNotMatch(bank, /Копилка/u);
+  const gel = await ask("Сколько лари на счёту в BOG?");
+  assert.match(gel, /84\.50 GEL/u);
+  assert.doesNotMatch(gel, /USD/u);
+  assert.match(await ask("Сколько на счету Копилка?"), /12\.50 GEL/u);
+  assert.match(await ask("Сколько на счету TBC?"), /Не нашёл/u);
+  assert.equal(calls.length, 0);
+  await ask("Сколько на счету было вчера?");
+  assert.ok(calls[0].finances);
+  await post("life/book", {
+    key: id(),
+    version: enabled.id,
+    value: { ...value, assistantAccess: false },
+  });
+  assert.match(await ask("Сколько на счету?"), /Доступ ассистента/u);
+  await ask("Продолжим");
+  assert.doesNotMatch(
+    JSON.stringify(calls.at(-1)?.history),
+    /84\.50|112\.50|27\.00/u,
+  );
+  assert.equal(
+    (await post("life/list", { section: "finance" })).items.length,
+    1,
+  );
+});
+
 test("finance actions record income and expenses from chat and keep dialogue context", async () => {
   const received: Parameters<Dialogue>[0][] = [];
   const memory = new Memory(
@@ -2011,7 +2099,7 @@ test("switching finance access off filters historical amounts and the mixed acti
   const thread = id();
   const ask = (query: string) =>
     post("life/talk", { thread, query, key: id() });
-  await ask("Покажи остаток");
+  await ask("Покажи расходы за месяц");
   assert.ok(payload?.finances);
   await post("life/book", {
     key: id(),

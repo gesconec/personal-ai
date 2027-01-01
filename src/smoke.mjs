@@ -594,19 +594,19 @@ try {
   });
   assert.match(await askFinances(), /расходы 12\.34/);
   const botSecret = randomBytes(24).toString("hex");
-  const fromTelegram = async () =>
+  const fromTelegram = async (text = "добавь 15 лари в бог", messageId = 500) =>
     (
       await worker.fetch(
         new Request("http://localhost/v1/telegram/webhook", {
           method: "POST",
           headers: { "X-Telegram-Bot-Api-Secret-Token": botSecret },
           body: JSON.stringify({
-            update_id: 500,
+            update_id: messageId,
             message: {
-              message_id: 500,
+              message_id: messageId,
               from: { id: 4242, is_bot: false },
               chat: { id: 4242, type: "private" },
-              text: "добавь 15 лари в бог",
+              text,
             },
           }),
         }),
@@ -619,6 +619,9 @@ try {
     ).json();
   assert.match((await fromTelegram()).text, /115\.00 GEL/u);
   assert.deepEqual(await fromTelegram(), { ok: true });
+  const balanceReply = await fromTelegram("сколько на счету", 501);
+  assert.match(balanceReply.text, /BOG · <b>115\.00 GEL<\/b>/u);
+  assert.match(balanceReply.text, /Итого · <b>135\.00 GEL<\/b>/u);
   const onSite = await call("life/list", {
     section: "finance",
     filter: { wallet: "BOG" },
