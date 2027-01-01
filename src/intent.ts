@@ -64,6 +64,19 @@ export const confirmAction =
 export const cancelAction =
   /^(?:отмена|отмени|не надо|нет|cancel|no|გაუქმება|არა)[!. ]*$/iu;
 
+// Keep the exact text after the colon even if a provider times out or
+// shortens the title. The owner still needs to approve the preview.
+export function explicitNote(query: string): Intent | undefined {
+  const title =
+    /^(?:(?:запиши|занеси|добавь|сохрани|внеси) в блокнот(?: отдельной заметкой)?|(?:создай|добавь) заметку|(?:create|add) (?:a )?note|ჩანაწერი გააკეთე)\s*:\s*([\s\S]+)$/iu
+      .exec(query)?.[1]
+      .trim();
+  if (!title) return;
+  return title.length <= 240
+    ? { intent: "note", title }
+    : { intent: "clarify" };
+}
+
 export function skipIntent(
   text: string,
   previousWeb: boolean,

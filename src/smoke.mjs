@@ -502,7 +502,7 @@ try {
       /Доступ ассистента/u,
     );
     assert.match(
-      await askThread("ჩანაწერი გააკეთე: ლურჯი ფანქარი", intentThread),
+      await askThread("ჩანაწერი გააკეთე ლურჯი ფანქარი", intentThread),
       /Подтверждаю/u,
     );
     assert.match(await askThread("ვადასტურებ", intentThread), /ლურჯი ფანქარი/u);

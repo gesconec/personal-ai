@@ -527,6 +527,10 @@ test("inferred schedule, notebook, private boundaries and classifier failure", a
   await ask("Подтверждаю");
   assert.equal((await post("life/list", { section: "task" })).items.length, 0);
   assert.equal(await ask("Расскажи анекдот"), "Обычный диалог");
+  const draft = await ask("Занеси в блокнот отдельной заметкой: Маяк 77");
+  assert.match(draft, /Маяк 77[\s\S]*Подтверждаю/u);
+  await ask("Отмена");
+  assert.equal((await post("life/list", { section: "note" })).items.length, 2);
 });
 
 test("current balances come straight from Finances, including Telegram-style follow-ups", async () => {

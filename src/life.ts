@@ -3,6 +3,7 @@ import {
   classify,
   confirmAction,
   cancelAction,
+  explicitNote,
   intentSchema,
   isIntentWrite,
   proposalSchema,
@@ -554,7 +555,8 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     /[?？]|^(?:სად|ვინ|როდის|რა|რომელი|რატომ|რამდენი|როგორ|მითხარი|შემახსენე|где|кто|когда|как|сколько|почему|расскажи|напомни|which|what|how|where|who|when|why)(?!\p{L})|^како[йеяюи]/iu.test(
       query,
     );
-  const createReminder = reminderRequest(query);
+  const note = explicitNote(query);
+  const createReminder = !note && reminderRequest(query);
   const directBalance = asksCurrentBalance(query, !!conversation[0]?.finance);
   const remember = rememberRequest(query);
   const money = mentionsMoney(query);
@@ -593,6 +595,8 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   let route: Intent = { intent: "chat" };
   if (prior) {
     route = intentSchema.safeParse(format(prior).meta.route).data ?? route;
+  } else if (note) {
+    route = note;
   } else if (
     m.ai.classifyIntent &&
     !confirm &&
@@ -1426,6 +1430,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           personal: search.route !== "none" && search.route !== "error",
           privateScope: !!memoryProject,
           localOnly:
+            noteRequest ||
             route.intent !== "chat" ||
             !!month ||
             matchesRecord ||
