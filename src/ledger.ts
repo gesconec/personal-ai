@@ -306,6 +306,46 @@ export function selectBalances(
 }
 
 type Account = { name: string; currency: string };
+// The model may suggest a direction, never invent a counterparty, account or amount.
+export function proposedEntry(
+  query: string,
+  direction: "in" | "out",
+  accounts: Account[],
+  date: string,
+) {
+  const amounts = query.match(/\d+(?:[.,]\d+)?/gu) ?? [];
+  const currencies = currencyWords.filter(([re]) => re.test(query));
+  if (
+    amounts.length !== 1 ||
+    /[.,]\d{3}/u.test(amounts[0]) ||
+    currencies.length > 1 ||
+    /перевод|переведи|между|обмен|transfer|exchange|გადარიცხ/iu.test(query)
+  )
+    return null;
+  const named = accounts.filter(
+    (a) =>
+      mentions(query, a.name) ||
+      banks.some(([, re]) => re.test(query) && re.test(a.name)),
+  );
+  const matches = named.filter(
+    (a) => !currencies.length || a.currency === currencies[0][1],
+  );
+  if (
+    matches.length !== 1 ||
+    banks.filter(([, re]) => re.test(query)).length > 1
+  )
+    return null;
+  const draft = financeActionDraft.safeParse({
+    amount: Number(amounts[0].replace(",", ".")),
+    direction,
+    date,
+    category: null,
+    account: matches[0].name,
+    currency: matches[0].currency,
+    note: query.slice(0, 240),
+  });
+  return draft.success ? draft.data : null;
+}
 export function accountOptions<T extends Account>(accounts: T[], name: string) {
   const norm = (s: string) => s.normalize("NFKC").trim().toLowerCase();
   const bank = bankIn(name);

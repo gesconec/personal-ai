@@ -1,5 +1,18 @@
 import { z } from "zod";
 import {
+  classify,
+  confirmAction,
+  cancelAction,
+  intentSchema,
+  isIntentWrite,
+  proposalSchema,
+  readModule,
+  routeName,
+  skipIntent,
+  type Intent,
+  type Proposal,
+} from "./intent.js";
+import {
   actionKey,
   diagnostic,
   errorCode,
@@ -20,6 +33,7 @@ import { photoDigest } from "./card.js";
 import {
   interpretReminders,
   isReminderKind,
+  localClock,
   reminderRequest,
   reminderPart,
   remindersForHome,
@@ -39,6 +53,7 @@ import {
   interpretFinanceActions,
   ledger,
   mentionsMoney,
+  proposedEntry,
   saveBook,
   selectBalances,
   type FinanceActionDraft,
@@ -182,7 +197,7 @@ async function savedPlan<T>(
     throw error;
   }
 }
-export const lifeReadModule = z.enum(["garage", "tasks", "calendar"]);
+export const lifeReadModule = readModule;
 type LifeReadModule = z.infer<typeof lifeReadModule>;
 export interface Dialogue {
   (
@@ -196,6 +211,7 @@ export interface Dialogue {
       personal: boolean;
       privateScope?: boolean;
       localOnly?: boolean;
+      module?: LifeReadModule;
       finances?: NonNullable<Awaited<ReturnType<typeof financialContext>>>;
     },
     readLife?: (module: LifeReadModule) => Promise<Row[]>,
@@ -212,14 +228,30 @@ export interface Dialogue {
   }>;
 }
 
-function readAssistantLife(m: Memory, module: LifeReadModule) {
+function readAssistantLife(
+  m: Memory,
+  module: LifeReadModule,
+  date?: string | null,
+) {
   if (module === "garage")
     return m.rows(
       "SELECT substr(body,1,120) AS model,private,json_extract(meta,'$.year') AS year,json_extract(meta,'$.mileage') AS mileage,json_extract(meta,'$.former') AS former FROM messages WHERE owner_id='local' AND active=1 AND json_extract(meta,'$.kind')='car' ORDER BY rowid DESC LIMIT 20",
     );
+  const modules = {
+    tasks: ["task"],
+    calendar: ["event"],
+    agenda: ["event", "task", "reminder"],
+    reminders: ["reminder"],
+    notes: ["note"],
+    goals: ["goal"],
+    people: ["person"],
+    documents: ["document"],
+  };
   return m.rows(
-    "SELECT substr(body,1,250) AS title,json_extract(meta,'$.date') AS date,json_extract(meta,'$.time') AS time,json_extract(meta,'$.done') AS done FROM messages WHERE owner_id='local' AND active=1 AND private=0 AND json_extract(meta,'$.kind')=? AND coalesce(json_extract(meta,'$.archived'),0)=0 ORDER BY coalesce(json_extract(meta,'$.date'),'9999') ASC,rowid DESC LIMIT 20",
-    module === "tasks" ? "task" : "event",
+    "SELECT substr(body,1,250) AS title,json_extract(meta,'$.kind') AS kind,json_extract(meta,'$.date') AS date,json_extract(meta,'$.time') AS time,json_extract(meta,'$.done') AS done FROM messages WHERE owner_id='local' AND active=1 AND private=0 AND json_extract(meta,'$.kind') IN (SELECT value FROM json_each(?)) AND coalesce(json_extract(meta,'$.archived'),0)=0 AND (? IS NULL OR json_extract(meta,'$.date')=?) ORDER BY coalesce(json_extract(meta,'$.done'),0),coalesce(json_extract(meta,'$.date'),'9999'),json_extract(meta,'$.time'),rowid DESC LIMIT 20",
+    JSON.stringify(modules[module]),
+    date ?? null,
+    date ?? null,
   );
 }
 async function recordReminderDrafts(
@@ -244,16 +276,22 @@ async function recordReminderDrafts(
     );
     if (!existing) {
       try {
-        const saved = (await life(m, "save", {
-          key: itemKey,
-          kind: draft.kind,
-          body: draft.title,
-          date: draft.date,
-          time: draft.time ?? "09:00",
-          notify: true,
-          zone: timeZone,
-          private: true,
-        })) as { id: string };
+        const saved = (await life(
+          m,
+          "save",
+          {
+            key: itemKey,
+            kind: draft.kind,
+            body: draft.title,
+            date: draft.date,
+            time: draft.time ?? "09:00",
+            notify: true,
+            zone: timeZone,
+            private: true,
+          },
+          undefined,
+          { chatItem: true },
+        )) as { id: string };
         [existing] = await m.rows(
           "SELECT id,body,meta,active FROM messages WHERE id=?",
           saved.id,
@@ -499,7 +537,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     currentSettings(m),
     financialPermission(m),
     m.rows(
-      "SELECT substr(m.body,1,750) AS body,json_extract(m.meta,'$.kind') AS kind,json_extract(m.meta,'$.financialContext') AS finance,json_extract(m.meta,'$.grounded') AS grounded,json_extract(m.meta,'$.webTurn') AS webTurn,json_extract(m.meta,'$.protectedLife') AS protectedLife,json_extract(m.meta,'$.memoryProject') AS project,p.body AS prompt FROM messages m LEFT JOIN messages p ON p.id=json_extract(m.meta,'$.parent') AND p.active=1 AND json_extract(p.meta,'$.thread')=json_extract(m.meta,'$.thread') WHERE m.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind') IN ('user','assistant') AND m.external_id<>? ORDER BY coalesce(p.rowid,m.rowid) DESC,m.rowid DESC LIMIT 12",
+      "SELECT m.id,m.created,json_extract(m.meta,'$.proposalZone') AS proposalZone,json_extract(m.meta,'$.proposal') AS proposal,json_extract(m.meta,'$.topic') AS topic,substr(m.body,1,750) AS body,json_extract(m.meta,'$.kind') AS kind,json_extract(m.meta,'$.financialContext') AS finance,json_extract(m.meta,'$.grounded') AS grounded,json_extract(m.meta,'$.webTurn') AS webTurn,json_extract(m.meta,'$.protectedLife') AS protectedLife,json_extract(m.meta,'$.memoryProject') AS project,p.body AS prompt FROM messages m LEFT JOIN messages p ON p.id=json_extract(m.meta,'$.parent') AND p.active=1 AND json_extract(p.meta,'$.thread')=json_extract(m.meta,'$.thread') WHERE m.active=1 AND json_extract(m.meta,'$.thread')=? AND json_extract(m.meta,'$.kind') IN ('user','assistant') AND m.external_id<>? ORDER BY coalesce(p.rowid,m.rowid) DESC,m.rowid DESC LIMIT 12",
       thread,
       ext,
     ),
@@ -512,14 +550,24 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   };
   const localized = (ru: string, en: string, ka: string) =>
     prefs.language === "ქართული" ? ka : prefs.language === "English" ? en : ru;
+  const question =
+    /[?？]|^(?:სად|ვინ|როდის|რა|რომელი|რატომ|რამდენი|როგორ|მითხარი|შემახსენე|где|кто|когда|как|сколько|почему|расскажи|напомни|which|what|how|where|who|when|why)(?!\p{L})|^како[йеяюи]/iu.test(
+      query,
+    );
   const createReminder = reminderRequest(query);
-  const balanceQuestion = asksCurrentBalance(query, !!conversation[0]?.finance);
-  const financeQuestion = balanceQuestion || asksFinance(query);
+  const directBalance = asksCurrentBalance(query, !!conversation[0]?.finance);
   const remember = rememberRequest(query);
-  const financeAction =
-    !balanceQuestion && !remember && financeActionRequest(query);
   const money = mentionsMoney(query);
-  const financialTurn = financeQuestion || financeAction || money;
+  const noteRequest =
+    /(?:блокнот|заметк|записн\p{L}* книжк|\bnotebook\b|\bnote\b|ჩანაწერ|ბლოკნოტ)/iu.test(
+      query,
+    );
+  const financeAction =
+    !directBalance &&
+    !remember &&
+    !noteRequest &&
+    (!createReminder || money) &&
+    financeActionRequest(query);
   const explicitProject = namedProject(query);
   const memoryProject =
     explicitProject ??
@@ -529,6 +577,64 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     query,
     typeof memoryProject === "string" ? memoryProject : undefined,
   );
+  const last = conversation[0];
+  const confirm = confirmAction.test(query);
+  const cancel = cancelAction.test(query) && !!last?.proposal;
+  const requestTime = prior?.created
+    ? Date.parse(String(prior.created))
+    : m.now();
+  const localZone = savedPrefs?.zone ?? zone ?? "Asia/Tbilisi";
+  const nowLocal = localClock(requestTime, localZone);
+  const previous = last?.finance
+    ? "finances"
+    : (last?.topic ??
+      (last?.protectedLife && !last?.proposal ? "garage" : null));
+  const knownFinance = directBalance || asksFinance(query);
+  let route: Intent = { intent: "chat" };
+  if (prior) {
+    route = intentSchema.safeParse(format(prior).meta.route).data ?? route;
+  } else if (
+    m.ai.classifyIntent &&
+    !confirm &&
+    !cancel &&
+    !remember &&
+    !financeAction &&
+    !createReminder &&
+    (!knownFinance || noteRequest) &&
+    !memoryProject &&
+    (!profile || question || noteRequest) &&
+    !recallRequest(query) &&
+    !(money && !financeAllowed && !noteRequest) &&
+    !skipIntent(
+      query,
+      !!(last?.grounded || last?.webTurn),
+      previous === "garage",
+    )
+  ) {
+    route = await classify(
+      m.ai.classifyIntent,
+      {
+        query,
+        localTime: nowLocal + " " + localZone,
+        ...(routeName.safeParse(previous).success
+          ? { previous: String(previous) }
+          : {}),
+      },
+      requestTime,
+      localZone,
+    );
+  }
+  const module = readModule.safeParse(route.intent).data;
+  const balanceQuestion = directBalance || route.intent === "balance";
+  const financeQuestion =
+    knownFinance || balanceQuestion || route.intent === "finances";
+  const inferredEntry = route.intent === "income" || route.intent === "expense";
+  const financialTurn =
+    financeQuestion ||
+    financeAction ||
+    money ||
+    inferredEntry ||
+    ((confirm || cancel) && !!last?.finance);
   const isFinancial = (row: Row) =>
     !!row.finance ||
     [row.body, row.prompt].some(
@@ -562,13 +668,6 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     }));
   const historyHasFinancialContext =
     useFinanceHistory && conversation.some(isFinancial);
-  const requestTime = prior?.created
-    ? Date.parse(String(prior.created))
-    : m.now();
-  const question =
-    /[?？]|^(?:სად|ვინ|როდის|რა|რომელი|რატომ|რამდენი|როგორ|მითხარი|შემახსენე|где|кто|когда|как|сколько|почему|расскажи|напомни|which|what|how|where|who|when|why)(?!\p{L})|^како[йеяюи]/iu.test(
-      query,
-    );
   const user = prior?.active
     ? { id: prior.id }
     : await m.save(
@@ -577,6 +676,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           body: query,
           private:
             question ||
+            route.intent !== "chat" ||
             financialTurn ||
             createReminder ||
             historyHasFinancialContext ||
@@ -586,11 +686,284 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         JSON.stringify({
           thread,
           kind: "user",
+          ...(confirm && last?.proposal ? { accepted: last.id } : {}),
+          ...(route.intent !== "chat" ? { route } : {}),
           ...(financialTurn ? { financialContext: true } : {}),
           ...(memoryProject ? { memoryProject } : {}),
-          ...(profile ? { memoryClass: profile } : {}),
+          ...(profile && route.intent === "chat"
+            ? { memoryClass: profile }
+            : {}),
         }),
       );
+  const receipt = (body: string, proposal?: Proposal, topic?: string) =>
+    m.save(
+      { key: ext + ".reply", private: true, body },
+      null,
+      JSON.stringify({
+        thread,
+        kind: "assistant",
+        parent: user.id,
+        refs: [],
+        protectedLife: true,
+        ...(topic ? { topic } : {}),
+        ...(financialTurn ? { financialContext: true } : {}),
+        ...(proposal ? { proposal, proposalZone: localZone } : {}),
+      }),
+    );
+  const clarify = localized(
+    "Ничего не изменил. Уточните, что и в какой раздел записать.",
+    "Nothing changed. What should I record and where?",
+    "არაფერი შეცვლილა. რა ჩავწერო და სად?",
+  );
+  const noFinance = localized(
+    "Операцию не записал. Включите «Доступ ассистента» в настройках финансов.",
+    "Nothing recorded. Enable assistant access in Finances.",
+    "არ ჩაიწერა. ჩართეთ ასისტენტის წვდომა ფინანსებში.",
+  );
+  if (cancel)
+    return receipt(
+      localized(
+        "Отменено. Ничего не записал.",
+        "Cancelled. Nothing recorded.",
+        "გაუქმდა. არაფერი ჩაიწერა.",
+      ),
+    );
+  if (confirm) {
+    const proposal =
+      last?.kind === "assistant" &&
+      last.proposal &&
+      last.prompt &&
+      (!prior || format(prior).meta.accepted === last.id) &&
+      last.proposalZone === localZone &&
+      m.now() - Date.parse(String(last.created)) <= 600000
+        ? proposalSchema.safeParse(JSON.parse(String(last.proposal))).data
+        : undefined;
+    if (!proposal)
+      return receipt(
+        localized(
+          "Нет активной операции для подтверждения. Повторите запрос.",
+          "No pending action. Repeat the request.",
+          "დასადასტურებელი მოქმედება არ არის.",
+        ),
+      );
+    const itemKey = await actionKey(String(last.id), "confirmed", 0);
+    if (proposal.kind === "finance") {
+      if (!financeAllowed) return receipt(noFinance);
+      const { book, balances } = await garage(m);
+      if (!book.assistantAccess) return receipt(noFinance);
+      if (
+        !balances.some(
+          (b) =>
+            b.name === proposal.draft.account &&
+            b.currency === proposal.draft.currency,
+        )
+      )
+        return receipt(clarify);
+      return receipt(
+        await recordFinanceDrafts(
+          m,
+          [proposal.draft],
+          String(last.prompt),
+          itemKey,
+          book,
+          balances,
+          localZone,
+          localized,
+        ),
+      );
+    }
+    if (proposal.kind !== "note" && proposal.date && proposal.time)
+      return receipt(
+        await recordReminderDrafts(m, [proposal], itemKey, localZone),
+        undefined,
+        "agenda",
+      );
+    if (proposal.kind !== "note" && proposal.kind !== "task")
+      return receipt(clarify);
+    const saved = (await life(
+      m,
+      "save",
+      {
+        key: itemKey,
+        kind: proposal.kind,
+        body: proposal.title,
+        private: true,
+        ...(proposal.kind === "task" && proposal.date
+          ? { date: proposal.date }
+          : {}),
+      },
+      undefined,
+      { chatItem: true },
+    )) as { id: string };
+    const [verified] = await m.rows(
+      "SELECT id FROM messages WHERE owner_id='local' AND id=? AND active=1 AND body=? AND json_extract(meta,'$.kind')=?",
+      saved.id,
+      proposal.title,
+      proposal.kind,
+    );
+    if (!verified)
+      return receipt(
+        localized(
+          "Не удалось проверить запись.",
+          "Cannot verify the saved entry.",
+          "ჩანაწერი ვერ დადასტურდა.",
+        ),
+      );
+    return receipt(
+      (proposal.kind === "note"
+        ? localized("📝 В блокноте", "📝 In Notes", "📝 ჩანაწერები")
+        : localized("✅ В задачах", "✅ In Tasks", "✅ დავალებები")) +
+        "\n" +
+        proposal.title,
+      undefined,
+      proposal.kind === "task" ? "tasks" : "notes",
+    );
+  }
+  if (route.intent === "clarify") return receipt(clarify);
+  if (isIntentWrite(route.intent)) {
+    let proposal: Proposal;
+    let preview: string;
+    if (inferredEntry) {
+      if (!financeAllowed) return receipt(noFinance);
+      const { book, balances } = await garage(m);
+      if (!book.assistantAccess) return receipt(noFinance);
+      const draft = proposedEntry(
+        query,
+        route.intent === "income" ? "in" : "out",
+        balances,
+        route.date ?? nowLocal.slice(0, 10),
+      );
+      if (!draft)
+        return receipt(
+          localized(
+            "Не записал. Укажите доход или расход, одну сумму, валюту и счёт.",
+            "Specify one income or expense, amount, currency and account.",
+            "მიუთითეთ ოპერაცია, თანხა, ვალუტა და ანგარიში.",
+          ),
+        );
+      proposal = { kind: "finance", draft };
+      preview =
+        (draft.direction === "in" ? "+" : "−") +
+        draft.amount.toFixed(2) +
+        " " +
+        draft.currency +
+        " · " +
+        draft.account +
+        " · " +
+        draft.date;
+    } else {
+      const checked = proposalSchema.safeParse(
+        route.intent === "note"
+          ? { kind: "note", title: route.title }
+          : {
+              kind: route.intent,
+              title: route.title,
+              date: route.date ?? null,
+              time: route.time ?? null,
+            },
+      );
+      if (!checked.success || checked.data.kind === "finance")
+        return receipt(clarify);
+      proposal = checked.data;
+      if (
+        proposal.kind !== "note" &&
+        ((!proposal.date && proposal.time) ||
+          (proposal.kind !== "task" && (!proposal.date || !proposal.time)))
+      )
+        return receipt(
+          localized(
+            "Укажите дело, дату и время в одном сообщении. Пока ничего не записал.",
+            "Please specify the date and time. Nothing saved.",
+            "მიუთითეთ თარიღი და დრო. ჯერ არ ჩამიწერია.",
+          ),
+        );
+      const label = {
+        note: localized("Блокнот", "Notes", "ჩანაწერები"),
+        task: localized("Задачи", "Tasks", "დავალებები"),
+        event: localized("Календарь", "Calendar", "კალენდარი"),
+        reminder: localized("Напоминания", "Reminders", "შეხსენებები"),
+      };
+      preview = [
+        label[proposal.kind],
+        proposal.title,
+        proposal.kind !== "note" ? proposal.date : null,
+        proposal.kind !== "note" ? proposal.time : null,
+        proposal.kind !== "note" && proposal.time ? localZone : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    }
+    return receipt(
+      "📝 " +
+        preview +
+        "\n" +
+        localized(
+          "Записать? Ответьте «Подтверждаю» или «Отмена» в течение 10 минут.",
+          "Save? Reply “Confirm” or “Cancel” within 10 minutes.",
+          "ჩავწერო? 10 წუთში მომწერეთ „ვადასტურებ“ ან „გაუქმება“.",
+        ),
+      proposal,
+      route.intent,
+    );
+  }
+  if (
+    module &&
+    (module === "agenda" ||
+      module === "tasks" ||
+      module === "calendar" ||
+      module === "reminders")
+  ) {
+    const scopes = {
+      agenda: ["task", "event", "reminder"],
+      tasks: ["task"],
+      calendar: ["event"],
+      reminders: ["reminder"],
+    };
+    // Chat-created alerts are rendered only for the signed-in owner, never
+    // passed to a model or included in the next turn's history.
+    const day = route.date ?? null;
+    const rows = await m.rows(
+      "SELECT substr(body,1,200) AS title,json_extract(meta,'$.kind') AS kind,json_extract(meta,'$.date') AS day,json_extract(meta,'$.time') AS clock FROM messages WHERE owner_id='local' AND active=1 AND (private=0 OR json_extract(meta,'$.chatItem')=1) AND coalesce(json_extract(meta,'$.archived'),0)=0 AND coalesce(json_extract(meta,'$.done'),0)=0 AND json_extract(meta,'$.kind') IN (SELECT value FROM json_each(?)) AND ((? IS NOT NULL AND json_extract(meta,'$.date')=?) OR (? IS NULL AND (json_extract(meta,'$.kind')='task' OR json_extract(meta,'$.date')>=?))) ORDER BY coalesce(day,'9999'),clock,rowid DESC LIMIT 16",
+      JSON.stringify(scopes[module]),
+      day,
+      day,
+      day,
+      nowLocal.slice(0, 10),
+    );
+    const list = rows
+      .filter((r) => !secret(String(r.title)))
+      .map((r) =>
+        [
+          r.kind === "event" ? "📅" : r.kind === "task" ? "✅" : "⏰",
+          r.day,
+          r.clock,
+          r.title,
+        ]
+          .filter(Boolean)
+          .join(" "),
+      );
+    if (list.length > 15)
+      list[15] = localized(
+        "Остальные записи доступны в приложении.",
+        "More entries in the app.",
+        "სხვა ჩანაწერები აპშია.",
+      );
+    return receipt(
+      list.join("\n") ||
+        [
+          day,
+          localized(
+            "Активных записей не нашёл.",
+            "No matching active entries.",
+            "აქტიური ჩანაწერები ვერ მოიძებნა.",
+          ),
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      undefined,
+      module,
+    );
+  }
   if (remember && !createReminder) {
     const [saved] = await m.rows(
       "SELECT id FROM messages WHERE id=? AND owner_id='local' AND active=1 AND private=0 AND EXISTS (SELECT 1 FROM terms WHERE id=messages.id)",
@@ -1053,14 +1426,21 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
           personal: search.route !== "none" && search.route !== "error",
           privateScope: !!memoryProject,
           localOnly:
+            route.intent !== "chat" ||
             !!month ||
             matchesRecord ||
             recallRequest(query) ||
             (!!profile && !directWeb) ||
             (money && !publicFreshness.test(query)),
+          ...(module ? { module } : {}),
           ...(finances ? { finances } : {}),
         },
-        (module) => readAssistantLife(m, module),
+        (selected) =>
+          readAssistantLife(
+            m,
+            selected,
+            selected === module ? route.date : null,
+          ),
       );
       retryable = result.retryable === true;
       grounded = result.grounded === true;
@@ -1166,6 +1546,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         ? { retryable: true, requestKey: key }
         : {}),
       ...(memoryProject ? { memoryProject } : {}),
+      ...(module ? { topic: module } : {}),
       ...(grounded ? { grounded: true } : {}),
       ...(webTurn ? { webTurn: true } : {}),
       ...(showLinks ? { showLinks: true } : {}),
@@ -1182,7 +1563,7 @@ export async function life(
   path: string,
   data: unknown,
   respond?: Dialogue,
-  writeGuard?: { financeAccess?: boolean },
+  writeGuard?: { financeAccess?: boolean; chatItem?: boolean },
 ) {
   switch (path) {
     case "photo": {
@@ -1508,6 +1889,8 @@ export async function life(
           reminderKey: same ? previous?.reminderKey : key,
         });
       }
+      if (writeGuard?.chatItem)
+        stored = JSON.stringify({ ...JSON.parse(stored), chatItem: true });
       return m.save(
         {
           key: "item." + key,

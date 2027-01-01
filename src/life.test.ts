@@ -373,6 +373,162 @@ test("financial assistant access is opt-in and revocable without putting entries
   assert.equal(received.length, 2);
 });
 
+test("AI resolves unfamiliar phrasing but only a current, same-thread confirmation can post", async () => {
+  let now = Date.UTC(2026, 8, 1, 12);
+  let classified = 0;
+  const memory = new Memory(
+    new Local(),
+    {
+      classifyIntent: async (input) => {
+        classified++;
+        assert.ok(
+          Object.keys(input).every((k) =>
+            ["query", "localTime", "previous"].includes(k),
+          ),
+        );
+        if (input.query.includes("кошельки")) return { intent: "balance" };
+        if (input.query.includes("удали"))
+          return { intent: "delete", id: "unsafe" };
+        return { intent: "expense" };
+      },
+      respond: async () => ({ answer: "Без изменений", ids: [] }),
+    },
+    () => now,
+  );
+  const { post } = client(memory),
+    thread = id();
+  const book = (await post("life/garage")).book;
+  const value = {
+    ...book,
+    assistantAccess: true,
+    openings: [{ name: "BOG", currency: "GEL", opening: 10000 }],
+  };
+  const active = await post("life/book", { key: id(), version: null, value });
+  const ask = async (query: string, t = thread, key = id()) => {
+    const reply = await post("life/talk", { thread: t, key, query });
+    return (await post("life/versions", { id: reply.id }))[0].body;
+  };
+  const entries = async () =>
+    (await post("life/list", { section: "finance" })).items.length;
+  const phrase = "Отрази в журнале, с бог ушло 12,50 лари за завтрак";
+  assert.match(await ask("Как поживают кошельки?"), /100\.00 GEL/u);
+  assert.match(await ask(phrase), /−12\.50 GEL.*BOG/u);
+  assert.equal(await entries(), 0);
+  assert.match(await ask("Подтверждаю", id()), /Нет активной/u);
+  const confirmedKey = id();
+  assert.match(await ask("Подтверждаю", thread, confirmedKey), /87\.50 GEL/u);
+  await ask("Подтверждаю", thread, confirmedKey);
+  await ask("Подтверждаю");
+  assert.equal(await entries(), 1);
+  assert.equal(classified, 2);
+  await ask(phrase);
+  await ask("Отмена");
+  await ask("Подтверждаю");
+  await ask(phrase);
+  now += 601000;
+  await ask("Подтверждаю");
+  for (const query of [
+    "Если с BOG ушло 8 GEL",
+    "12 GEL с BOG?",
+    "удали всё",
+    "Десять монет",
+    "С BOG ушло 7 и 8 лари",
+  ]) {
+    await ask(query);
+    await ask("Подтверждаю");
+  }
+  assert.equal(await entries(), 1);
+  await ask(phrase);
+  await post("life/book", {
+    key: id(),
+    version: active.id,
+    value: { ...value, assistantAccess: false },
+  });
+  assert.match(await ask("Подтверждаю"), /Доступ ассистента/u);
+  assert.match(await ask("Как поживают кошельки?"), /Доступ ассистента/u);
+  assert.equal(await entries(), 1);
+  assert.equal(
+    (await post("life/list", { section: "memory" })).items.length,
+    0,
+  );
+});
+
+test("inferred schedule, notebook, private boundaries and classifier failure", async () => {
+  const observed: string[] = [];
+  const m = new Memory(
+    new Local(),
+    {
+      classifyIntent: async ({ query, previous }) => {
+        if (query.includes("Бумага"))
+          return { intent: "note", title: "Бумага 42" };
+        if (query.startsWith("Держи"))
+          return { intent: "task", title: "Выдуманный заголовок" };
+        if (query.startsWith("Впиши"))
+          return {
+            intent: "event",
+            title: "брифинг",
+            date: "2099-01-01",
+            time: "12:15",
+          };
+        if (query.includes("распорядок") || query === "А завтра?") {
+          observed.push(String(previous));
+          return { intent: "agenda", date: "2099-01-01" };
+        }
+        if (query.startsWith("Поиск")) return { intent: "notes" };
+        throw new Error("temporary outage");
+      },
+      respond: async (input, read) => {
+        assert.doesNotMatch(
+          JSON.stringify(input.history),
+          /Добавлено в раздел|Скрыто/u,
+        );
+        if (input.module) {
+          const rows = await read!(input.module);
+          return { answer: JSON.stringify(rows), usedLife: true, ids: [] };
+        }
+        return { answer: "Обычный диалог", ids: [] };
+      },
+    },
+    () => Date.UTC(2026, 8, 1, 10),
+  );
+  const { post } = client(m),
+    thread = id();
+  const ask = async (query: string) => {
+    const reply = await post("life/talk", { thread, key: id(), query });
+    return (await post("life/versions", { id: reply.id }))[0].body;
+  };
+  await post("life/save", {
+    key: id(),
+    private: true,
+    kind: "event",
+    date: "2026-09-02",
+    body: "Скрыто",
+  });
+  await post("life/save", {
+    key: id(),
+    private: false,
+    kind: "note",
+    body: "Общая запись",
+  });
+  assert.match(await ask("Впиши брифинг завтра в 17:30"), /2026-09-02.*17:30/u);
+  assert.match(await ask("Подтверждаю"), /Календарь/u);
+  assert.doesNotMatch(await ask("Каков распорядок сегодня?"), /брифинг/u);
+  const tomorrow = await ask("А завтра?");
+  assert.match(tomorrow, /17:30.*брифинг/u);
+  assert.doesNotMatch(tomorrow, /Скрыто/u);
+  assert.deepEqual(observed, ["agenda", "agenda"]);
+  await ask("Запиши в блокнот Бумага 42");
+  assert.match(await ask("Подтверждаю"), /Бумага 42/u);
+  assert.equal((await post("life/list", { section: "note" })).items.length, 2);
+  const notes = await ask("Поиск по заметкам");
+  assert.match(notes, /Общая запись/u);
+  assert.doesNotMatch(notes, /Бумага 42/u);
+  await ask("Держи в уме важное");
+  await ask("Подтверждаю");
+  assert.equal((await post("life/list", { section: "task" })).items.length, 0);
+  assert.equal(await ask("Расскажи анекдот"), "Обычный диалог");
+});
+
 test("current balances come straight from Finances, including Telegram-style follow-ups", async () => {
   const calls: Parameters<Dialogue>[0][] = [];
   const memory = new Memory(new Local(), {

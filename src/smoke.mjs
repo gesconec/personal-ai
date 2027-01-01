@@ -107,6 +107,28 @@ try {
       const modelInput = JSON.parse(sent.contents[0].parts[0].text);
       const probe = modelInput.check === true;
       assert.equal(init.headers["x-goog-api-key"], "synthetic-gemini-key");
+      if (
+        sent.systemInstruction.parts[0].text.includes(
+          "Classify only the current owner's message",
+        )
+      ) {
+        assert.equal(sent.tools, undefined);
+        assert.ok(
+          Object.keys(modelInput).every((k) =>
+            ["query", "localTime", "previous"].includes(k),
+          ),
+        );
+        const intent = modelInput.query.includes("ჩანაწერი")
+          ? { intent: "note", title: "ლურჯი ფანქარი" }
+          : modelInput.query.includes("spare")
+            ? { intent: "balance" }
+            : { intent: "chat" };
+        return Response.json({
+          candidates: [
+            { content: { parts: [{ text: JSON.stringify(intent) }] } },
+          ],
+        });
+      }
       if (sent.tools) {
         publicCalls.push(modelInput);
         assert.match(
@@ -473,6 +495,18 @@ try {
     assert.equal(calledModels.length, callsBeforeGarage);
     await askThread("Погода в Батуми", garageThread);
     assert.equal(publicCalls.at(-1).previousQuestions, undefined);
+    const intentThread = crypto.randomUUID();
+    const beforeRouting = publicCalls.length;
+    assert.match(
+      await askThread("How much do I have to spare?", intentThread),
+      /Доступ ассистента/u,
+    );
+    assert.match(
+      await askThread("ჩანაწერი გააკეთე: ლურჯი ფანქარი", intentThread),
+      /Подтверждаю/u,
+    );
+    assert.match(await askThread("ვადასტურებ", intentThread), /ლურჯი ფანქარი/u);
+    assert.equal(publicCalls.length, beforeRouting);
     await callModelWorker("delete", { id: updatedCar.id });
     await callModelWorker("delete", { id: secondCar.id });
     assert.equal(

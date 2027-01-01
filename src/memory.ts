@@ -190,6 +190,9 @@ export const candidates = z.strictObject({
     .max(12),
 });
 export interface Provider {
+  classifyIntent?: (
+    input: import("./intent.js").IntentInput,
+  ) => Promise<unknown>;
   planReminder?: import("./reminders.js").ReminderPlanner;
   planFinance?: import("./ledger.js").FinancePlanner;
   planActions?: (input: {

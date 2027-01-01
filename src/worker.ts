@@ -10,6 +10,7 @@ import {
 import { secret } from "./memory.js";
 import { answerText, googleSuggestions } from "./chat-format.js";
 import { life, lifeReadModule, type Dialogue } from "./life.js";
+import { intentPrompt } from "./intent.js";
 import { telegram, type TelegramConfig } from "./telegram.js";
 import {
   deliverReminders,
@@ -350,6 +351,17 @@ function assistantModel(
     }
   }
   return {
+    classifyIntent: async (input) => {
+      const selected = await (connection ??= resolve());
+      if (!selected) return null;
+      if (selected.server) await reserve?.();
+      return dependency(
+        "intent",
+        (signal) => modelJSON(selected, intentPrompt, input, signal, 750),
+        4500,
+        false,
+      );
+    },
     planReminder: async (input) =>
       z
         .object({ items: z.array(reminderDraft).max(8) })
@@ -392,7 +404,7 @@ function assistantModel(
       const style =
         localDefaults +
         concierge +
-        " Respect preferences.style for the owner's preferred form of address. Use structured records before considering search. Use evidence.created as the recording date. Resolve relative dates inside old messages relative to that date. Prefer later corrections for current facts and the relevant past state for historical questions. Distinguish recording dates from event dates. Never claim to have written to a ledger or changed a balance. You cannot post transactions in this response. Only finances.balances and the supplied ledger are authoritative for money, never chat history or memory.";
+        " Respect preferences.style for the owner's preferred form of address. Use structured records before considering search. Use evidence.created as the recording date. Resolve relative dates inside old messages relative to that date. Prefer later corrections for current facts and the relevant past state for historical questions. Distinguish recording dates from event dates. This call is read-only. Never claim to have saved, modified, scheduled, or deleted anything. Only finances.balances and the supplied ledger are authoritative for money, never chat history or memory.";
       const localPrompt =
         prompt.replace(
           / You may search the web:.*?(?= Distinguish current)/u,
@@ -512,6 +524,8 @@ function assistantModel(
               ids: result.ids,
             };
       };
+      if (readLife && input.module && !input.finances)
+        return answerFromLife(input.module);
       if (
         readLife &&
         !input.finances &&
