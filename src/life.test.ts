@@ -8,6 +8,7 @@ import { backup, restore } from "./backup.js";
 import { telegram } from "./telegram.js";
 import { telegramLogin } from "./auth.js";
 import { type Dialogue } from "./life.js";
+import { analyticsRequest } from "./analytics.js";
 import {
   deliverReminders,
   interpretReminder,
@@ -964,6 +965,213 @@ test("service guard rechecks intervals and book, supports multi-turn corrections
   assert.match(await ask("Подтверждаю"), /изменились/u);
   assert.match(await ask(next), /Нет категории/u);
   assert.equal((await list()).length, 2);
+});
+test("finance analysis forecasts from actual wallets, spots outliers and avoids duplicate recurring bills", async () => {
+  const { post, ask, calls, list, deny } = await concierge();
+  const save = (
+    date: string,
+    body: string,
+    minor: number,
+    folder: string,
+    scheduled = false,
+  ) =>
+    post("life/save", {
+      key: id(),
+      kind: "finance",
+      private: true,
+      wallet: "BOG",
+      currency: "GEL",
+      date,
+      body,
+      minor,
+      folder,
+      scheduled,
+    });
+  for (const month of ["06", "07", "08"]) {
+    await save("2026-" + month + "-04", "Домашний интернет", -3000, "Связь");
+    await save("2026-" + month + "-05", "Клуб", -1000, "Подписки");
+    await save("2026-" + month + "-06", "Хостинг", -400, "Подписки");
+  }
+  for (let i = 1; i <= 31; i++)
+    await save(
+      "2026-08-" + String(i).padStart(2, "0"),
+      "Овощи",
+      -100,
+      "Продукты",
+    );
+  await save("2026-09-01", "Продукты", -900, "Продукты");
+  await save("2026-09-01", "Хостинг", -400, "Подписки");
+  await save("2026-09-05", "Домашний интернет", -3200, "Связь", true);
+  await save("2026-08-30", "Неоплаченный сбор", -200, "Другое", true);
+  await save("2026-10-01", "Октябрь", -4500, "Жильё", true);
+  const result = await post("life/analytics");
+  assert.equal(result.period.remaining, 30);
+  const gel = result.reports.find(
+    (r: { currency: string }) => r.currency === "GEL",
+  );
+  assert.equal(gel.balance, 132400);
+  assert.equal(gel.planned, 3400);
+  assert.equal(gel.overdue, 200);
+  assert.equal(gel.expected, 1000);
+  assert.equal(gel.free, 128000);
+  assert.equal(gel.daily, 4266);
+  assert.equal(gel.pace, 100);
+  assert.equal(gel.variable, 2900);
+  assert.equal(gel.forecast, 125100);
+  assert.equal(gel.previousMatched.spent, 100);
+  assert.equal(gel.matched.spent, 1300);
+  assert.equal(gel.previous.spent, 7500);
+  assert.equal(gel.current.spent, 1300);
+  assert.equal(gel.recurringCount, 3);
+  assert.deepEqual(
+    gel.recurring.map((x: { state: string }) => x.state),
+    ["planned", "expected", "paid"],
+  );
+  assert.deepEqual(gel.unusual, [
+    { day: "2026-09-01", category: "Продукты", amount: 900, typical: 100 },
+  ]);
+  assert.equal(gel.focus.example, 90);
+  const count = (await list()).length;
+  assert.match(
+    await ask("Сколько у меня останется к концу месяца?"),
+    /1251\.00 GEL/u,
+  );
+  const follow = await ask("А на BOG?");
+  assert.match(follow, /1251\.00 GEL/u);
+  assert.doesNotMatch(follow, /USD/u);
+  assert.match(await ask("Сколько я могу тратить в день?"), /42\.66 GEL/u);
+  assert.match(
+    await ask("Какие есть регулярные платежи?"),
+    /Клуб.*10\.00 GEL/u,
+  );
+  assert.match(await ask("Есть необычные траты?"), /Продукты.*9\.00 GEL/u);
+  assert.match(await ask("Сравни расходы с прошлым месяцем"), /12\.00 GEL/u);
+  assert.match(await ask("На чём можно сэкономить?"), /0\.90 GEL/u);
+  assert.match(await ask("Daily budget in USD?"), /2\.90 USD/u);
+  assert.match(await ask("დღიური ბიუჯეტი"), /42\.66 GEL/u);
+  assert.equal((await list()).length, count);
+  assert.equal(calls.length, 0);
+  assert.equal((await list("memory")).length, 0);
+  await deny();
+  assert.match(await ask("Финансовая аналитика"), /Доступ ассистента/u);
+  assert.doesNotMatch(await ask("Какой дневной бюджет?"), /42\.66|1251/u);
+  assert.equal(
+    (await post("life/analytics", { wallet: "BOG" })).reports[0].balance,
+    132400,
+  );
+});
+test("finance analysis handles sparse data, calendar boundaries, hidden transfers and paid plans", async () => {
+  const m = new Memory(new Local(), {}, () => Date.UTC(2028, 1, 29, 22, 1));
+  const { post } = client(m);
+  const { book } = await post("life/garage");
+  assert.deepEqual((await post("life/analytics")).reports, []);
+  await post("life/book", {
+    key: id(),
+    version: null,
+    value: {
+      ...book,
+      openings: ["A", "B"].map((name) => ({
+        name,
+        currency: "GEL",
+        opening: 5000,
+      })),
+    },
+  });
+  const base = {
+    kind: "finance",
+    private: true,
+    wallet: "A",
+    currency: "GEL",
+    date: "2028-02-29",
+    body: "Счёт",
+  };
+  await post("life/save", { ...base, key: id(), minor: -2000, toWallet: "B" });
+  const plan = await post("life/save", {
+    ...base,
+    key: id(),
+    minor: -11000,
+    scheduled: true,
+  });
+  await post("life/save", {
+    ...base,
+    key: id(),
+    wallet: undefined,
+    minor: -300,
+  });
+  const feb = await post("life/analytics", { zone: "UTC" });
+  assert.equal(feb.period.remaining, 1);
+  assert.equal(feb.period.last, "2028-02-29");
+  const r = feb.reports[0];
+  assert.equal(r.balance, 10000);
+  assert.equal(r.daily, 0);
+  assert.equal(r.forecast, null);
+  assert.equal(r.free, -1000);
+  assert.equal(r.current.spent, 300);
+  assert.equal(r.unassigned, 1);
+  const a = (await post("life/analytics", { wallet: "A", zone: "UTC" }))
+    .reports[0];
+  assert.equal(a.balance, 3000);
+  assert.equal(a.current.spent, 0);
+  await post("life/save", {
+    ...base,
+    key: id(),
+    minor: -11000,
+    revision: plan.id,
+  });
+  const march = await post("life/analytics", { zone: "Asia/Tbilisi" });
+  assert.equal(march.period.today, "2028-03-01");
+  assert.equal(march.reports[0].planned, 0);
+  assert.equal(march.reports[0].previous.spent, 11300);
+  assert.equal(march.reports[0].balance, -1000);
+});
+test("analytics includes entries beyond the list page, excludes undone posts and respects direct commands", async () => {
+  const { post, ask } = await concierge();
+  for (let i = 0; i < 85; i++)
+    await post("life/save", {
+      key: id(),
+      kind: "finance",
+      private: true,
+      wallet: "BOG",
+      currency: "GEL",
+      date: "2026-09-01",
+      body: "Билет",
+      minor: -10,
+    });
+  const totals = async () =>
+    (await post("life/analytics", { wallet: "BOG" })).reports[0];
+  assert.equal((await totals()).current.spent, 850);
+  await ask("Спиши 15 лари с BOG за подписки");
+  assert.equal((await totals()).current.spent, 2350);
+  await ask("Отмени последний расход");
+  await ask("Подтверждаю");
+  assert.equal((await totals()).current.spent, 850);
+  assert.match(await ask("Сколько на BOG?"), /1491\.50 GEL/u);
+  assert.match(await ask("Добавь заметку: дневной бюджет"), /Подтверждаю/u);
+});
+test("current analysis leaves general questions and historical requests to existing handlers", () => {
+  for (const q of [
+    "Сколько дней до конца месяца?",
+    "Сколько воды нужно выпивать в день?",
+    "Сколько лари я потратил сегодня?",
+    "Сколько денег у меня сегодня на счету?",
+    "Какие у меня необычные расходы за ноябрь?",
+    "Что такое дневной бюджет?",
+    "Сравни цены на бензин с прошлым месяцем",
+    "Погода до конца месяца",
+    "Добавь заметку: финансовая аналитика",
+  ]) {
+    assert.equal(analyticsRequest(q), undefined, q);
+  }
+  assert.equal(
+    analyticsRequest("Какая сумма останется к концу месяца?"),
+    "forecast",
+  );
+  assert.equal(analyticsRequest("Сколько можно тратить каждый день?"), "daily");
+  assert.equal(analyticsRequest("Какие платежи повторяются?"), "recurring");
+  assert.equal(
+    analyticsRequest("Сколько останется в конце этого месяца?"),
+    "forecast",
+  );
 });
 test("current balances come straight from Finances, including Telegram-style follow-ups", async () => {
   const calls: Parameters<Dialogue>[0][] = [];

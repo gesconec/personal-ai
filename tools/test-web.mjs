@@ -220,6 +220,21 @@ try {
   await snapshot("finance");
   await page.setViewportSize({ width: 375, height: 812 });
   await snapshot("phone-finance");
+  await act("analytics");
+  await visible('#insights:has-text("Бюджет на день")');
+  assert.equal(await one("#insight-wallet").inputValue(), "Карта");
+  await snapshot("phone-analytics");
+  assert.ok(
+    await one("#modal").evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  );
+  await one("#insight-wallet").selectOption("");
+  await visible('.insight-hero:has-text("820,05")');
+  assert.doesNotMatch(
+    await one("#insights").innerText(),
+    /Где можно сэкономить/u,
+  );
+  await snapshot("phone-analytics-all");
+  await act("close");
   await act("new:finance");
   await visible("#edit");
   await snapshot("phone-cost");

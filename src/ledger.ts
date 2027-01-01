@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type Memory, uuid, Failure, secret } from "./memory.js";
+import { type Memory, type Row, uuid, Failure, secret } from "./memory.js";
 
 const accountName = z.string().trim().min(1).max(64);
 const currencyCode = z.string().regex(/^[A-Z]{3}$/);
@@ -288,6 +288,9 @@ const mentions = (text: string, name: string) =>
     "iu",
   ).test(text);
 
+export function namedWallet(query: string, balances: { name: string }[]) {
+  return balances.some((b) => mentions(query, b.name));
+}
 export function selectBalances(
   query: string,
   balances: Awaited<ReturnType<typeof garage>>["balances"],
@@ -770,30 +773,12 @@ export function nextDate(date: string, months: number) {
   d.setUTCDate(Math.min(original, d.getUTCDate()));
   return d.toISOString().split("T")[0];
 }
-export async function garage(m: Memory) {
-  const [cars, costs, flows, config, services, payments] = await m.store.batch([
-    [
-      "SELECT coalesce(json_extract(meta,'$.assetId'),id) AS vehicle,substr(body,1,120) AS label,json_extract(meta,'$.mileage') AS mileage,json_extract(meta,'$.former') AS former FROM messages WHERE active=1 AND owner_id='local' AND json_extract(meta,'$.kind')='car' ORDER BY rowid DESC",
-    ],
-    [
-      `SELECT ${vehicle} AS vehicle,${currency} AS currency,-sum(${amount}) AS spent,max(json_extract(meta,'$.mileage')) AS odometer,max(${day}) AS latest,count(*) AS entries ${transactions} ${posted} AND ${vehicle} IS NOT NULL GROUP BY 1,2 ORDER BY 2`,
-    ],
-    [
-      `WITH movements AS (SELECT ${wallet} AS source,${destination} AS target,${currency} AS currency,${amount} AS delta ${transactions} ${posted} AND ${amount}<>0)
+const balanceQuery = `WITH movements AS (SELECT ${wallet} AS source,${destination} AS target,${currency} AS currency,${amount} AS delta ${transactions} ${posted} AND ${amount}<>0)
     SELECT name,currency,sum(delta) AS delta FROM (
       SELECT source AS name,currency,delta FROM movements WHERE source IS NOT NULL
       UNION ALL SELECT target,currency,-delta FROM movements WHERE target IS NOT NULL
-    ) GROUP BY 1,2 ORDER BY 1,2`,
-    ],
-    [bookQuery],
-    [
-      `SELECT * FROM (SELECT id,${vehicle} AS vehicle,${category} AS category,${day} AS date,json_extract(meta,'$.mileage') AS mileage,json_extract(meta,'$.intervalMonths') AS months,json_extract(meta,'$.intervalKm') AS km,
-    row_number() OVER(PARTITION BY ${vehicle},${category} ORDER BY ${day} DESC,rowid DESC) AS position ${transactions} AND json_extract(meta,'$.service')=1) WHERE position=1 AND (months IS NOT NULL OR km IS NOT NULL) ORDER BY date`,
-    ],
-    [
-      `SELECT id,substr(body,1,100) AS label,${day} AS date,${amount} AS minor,${currency} AS currency,${wallet} AS wallet ${transactions} AND json_extract(meta,'$.scheduled')=1 ORDER BY date,rowid`,
-    ],
-  ]);
+    ) GROUP BY 1,2 ORDER BY 1,2`;
+function accountBalances(config: Row[], flows: Row[]) {
   const book = config[0]
     ? bookSchema.parse(JSON.parse(String(config[0].body)))
     : { ...standard, openings: [] };
@@ -809,6 +794,46 @@ export async function garage(m: Memory) {
     b.balance += Number(f.delta);
     if (!Number.isSafeInteger(b.balance)) throw new Failure(422);
   }
+  return { book, balances };
+}
+
+// Analysis must see the same wallet openings, transfers and transactions in
+// a single snapshot, regardless of the site’s current 80-entry page.
+export async function analyticsSnapshot(
+  m: Memory,
+  start: string,
+  through: string,
+) {
+  const [config, flows, rows] = await m.store.batch([
+    [bookQuery],
+    [balanceQuery],
+    [
+      `SELECT ${currency} AS currency,${wallet} AS wallet,${amount} AS minor,${day} AS day,${category} AS category,substr(body,1,100) AS label,coalesce(json_extract(meta,'$.scheduled'),0) AS planned ${transactions} AND ${destination} IS NULL AND ${amount}<>0 AND ${day}<=? AND (${day}>=? OR json_extract(meta,'$.scheduled')=1) ORDER BY day DESC,rowid DESC LIMIT 5001`,
+      through,
+      start,
+    ],
+  ]);
+  return { ...accountBalances(config, flows), rows, version: config[0]?.id };
+}
+export async function garage(m: Memory) {
+  const [cars, costs, flows, config, services, payments] = await m.store.batch([
+    [
+      "SELECT coalesce(json_extract(meta,'$.assetId'),id) AS vehicle,substr(body,1,120) AS label,json_extract(meta,'$.mileage') AS mileage,json_extract(meta,'$.former') AS former FROM messages WHERE active=1 AND owner_id='local' AND json_extract(meta,'$.kind')='car' ORDER BY rowid DESC",
+    ],
+    [
+      `SELECT ${vehicle} AS vehicle,${currency} AS currency,-sum(${amount}) AS spent,max(json_extract(meta,'$.mileage')) AS odometer,max(${day}) AS latest,count(*) AS entries ${transactions} ${posted} AND ${vehicle} IS NOT NULL GROUP BY 1,2 ORDER BY 2`,
+    ],
+    [balanceQuery],
+    [bookQuery],
+    [
+      `SELECT * FROM (SELECT id,${vehicle} AS vehicle,${category} AS category,${day} AS date,json_extract(meta,'$.mileage') AS mileage,json_extract(meta,'$.intervalMonths') AS months,json_extract(meta,'$.intervalKm') AS km,
+    row_number() OVER(PARTITION BY ${vehicle},${category} ORDER BY ${day} DESC,rowid DESC) AS position ${transactions} AND json_extract(meta,'$.service')=1) WHERE position=1 AND (months IS NOT NULL OR km IS NOT NULL) ORDER BY date`,
+    ],
+    [
+      `SELECT id,substr(body,1,100) AS label,${day} AS date,${amount} AS minor,${currency} AS currency,${wallet} AS wallet ${transactions} AND json_extract(meta,'$.scheduled')=1 ORDER BY date,rowid`,
+    ],
+  ]);
+  const { book, balances } = accountBalances(config, flows);
   return {
     book,
     standard,

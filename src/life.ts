@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { analytics, analyticsRequest, analyticsAnswer } from "./analytics.js";
 import {
   planVehicle,
   vehicleRequest,
@@ -750,6 +751,16 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     ? Date.parse(String(prior.created))
     : m.now();
   const nowLocal = localClock(requestTime, localZone);
+  const analysis =
+    !note &&
+    !createReminder &&
+    !ruleCommand &&
+    !rememberRequest(query) &&
+    !scenario &&
+    !correction &&
+    !financeActionRequest(query)
+      ? analyticsRequest(query, recent ? String(last.topic) : undefined)
+      : undefined;
   const vehicleText =
     recent &&
     vehicleFollowup(query) &&
@@ -761,6 +772,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
         query
       : query;
   const vehicleIntent =
+    !analysis &&
     !note &&
     !createReminder &&
     !ruleCommand &&
@@ -784,6 +796,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
   const vehicleTurn =
     !!vehicle || !!(vehicleIntent && vehicleIntent.specific && !financeAllowed);
   const control = !!(
+    analysis ||
     vehicleTurn ||
     correction ||
     ruleCommand ||
@@ -881,6 +894,7 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     knownFinance || balanceQuestion || route.intent === "finances";
   const inferredEntry = route.intent === "income" || route.intent === "expense";
   const financialTurn =
+    !!analysis ||
     vehicleTurn ||
     !!correction ||
     !!scenario ||
@@ -994,6 +1008,30 @@ async function talk(m: Memory, input: unknown, respond?: Dialogue) {
     "Reply “Confirm” or “Cancel” within 10 minutes.",
     "10 წუთში მომწერეთ „ვადასტურებ“ ან „გაუქმება“.",
   );
+  if (analysis) {
+    const report = financeAllowed
+      ? await analytics(m, nowLocal.slice(0, 10), {
+          assistant: true,
+          query,
+          wallet: !bankIn(query) ? alias?.value : undefined,
+        })
+      : null;
+    if (!report)
+      return receipt(
+        localized(
+          "Для аналитики включите «Доступ ассистента» в настройках финансов.",
+          "Enable assistant access in Finance settings for analysis.",
+          "ჩართეთ ასისტენტის წვდომა ფინანსების პარამეტრებში.",
+        ),
+        undefined,
+        "finances",
+      );
+    return receipt(
+      analyticsAnswer(report, analysis, localized),
+      undefined,
+      "analytics-" + analysis,
+    );
+  }
   if (vehicleTurn) {
     if (!vehicle) return receipt(noFinance);
     return receipt(
@@ -2244,6 +2282,18 @@ export async function life(
     }
     case "book":
       return saveBook(m, data);
+    case "analytics": {
+      const { wallet, zone } = z
+        .strictObject({
+          wallet: filters.shape.wallet,
+          zone: zoneSchema.optional(),
+        })
+        .parse(data);
+      const timeZone =
+        parseSettings(await currentSettings(m))?.zone ?? zone ?? "Asia/Tbilisi";
+      const today = localClock(m.now(), timeZone).slice(0, 10);
+      return analytics(m, today, { wallet });
+    }
     case "garage": {
       z.strictObject({}).parse(data);
       return garage(m);

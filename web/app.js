@@ -1,4 +1,4 @@
-import { financeCharts, badge } from "./finance.js";
+import { financeCharts, badge, analyticsPanel } from "./finance.js";
 import { answerText, chatHtml, googleSuggestions } from "./chat-format.js";
 import { directoryUI } from "./pickers.js";
 import { makeLibrary } from "./library.js";
@@ -633,6 +633,7 @@ function finances(list) {
     btn("wallets", "Счета", "wallet") +
     btn("entry:transfer", "Перевод", "arrow-right") +
     btn("entry:plan", "Платёж", "calendar-plus") +
+    btn("analytics", "Аналитика", "chart-no-axes-combined") +
     btn("financeSettings", "Настройки", "settings-2") +
     "</div>";
   const strip = balances.length
@@ -682,6 +683,53 @@ function finances(list) {
           : empty("finance")) +
         "</div>")
   );
+}
+async function showAnalytics() {
+  popup(
+    "Аналитика",
+    '<div id="insights" class="insights" aria-live="polite">Считаю…</div>',
+  );
+  const root = $("#insights");
+  let version = 0;
+  async function load(wallet, code) {
+    const request = ++version;
+    const old = root.querySelector("#insight-report");
+    if (old) old.textContent = "Считаю…";
+    const prev = root.querySelector("#insight-code");
+    if (prev) prev.disabled = true;
+    const data = await api("analytics", {
+      wallet: wallet || undefined,
+      zone: pref.zone,
+    });
+    if (!root.isConnected || request !== version) return;
+    const codes = data.reports.map((r) => [r.currency, r.currency]);
+    root.innerHTML =
+      '<div class="insight-select"><label>Счёт<select id="insight-wallet">' +
+      options(
+        [["", "Все счета"], ...accounts.wallets.map((w) => [w, w])],
+        wallet,
+      ) +
+      "</select></label>" +
+      (codes.length > 1
+        ? '<label>Валюта<select id="insight-code">' +
+          options(codes, code) +
+          "</select></label>"
+        : "") +
+      '</div><div id="insight-report"></div>';
+    const select = $("#insight-code");
+    const renderReport = () => {
+      $("#insight-report").innerHTML = analyticsPanel(data, select?.value, {
+        esc,
+        money,
+      });
+    };
+    $("#insight-wallet").onchange = (e) => {
+      load(e.target.value, select?.value).catch(error);
+    };
+    if (select) select.onchange = renderReport;
+    renderReport();
+  }
+  await load(selection.wallet, selection.denomination);
 }
 function financeSettings() {
   const enabled = accounts.book.assistantAccess === true;
@@ -1966,6 +2014,8 @@ async function act(action) {
       return wallets(key);
     case "financeSettings":
       return financeSettings();
+    case "analytics":
+      return showAnalytics();
     case "categories":
       return categories(key);
     case "removeCategory": {

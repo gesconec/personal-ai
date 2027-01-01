@@ -459,6 +459,112 @@ header {
   min-width: 0;
   font-variant-numeric: tabular-nums;
 }
+.insights,
+#insight-report,
+.insights section,
+.insight-list {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.insight-select {
+  display: flex;
+  gap: 10px;
+}
+.insight-select label {
+  min-width: 0;
+}
+.insight-select label:first-child {
+  flex: 1;
+}
+.insights section {
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  gap: 10px;
+}
+.insights h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.insights small {
+  display: block;
+  color: var(--soft);
+  font-size: 13px;
+}
+.insights summary {
+  color: var(--accent);
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 14px;
+}
+.insight-list {
+  margin-top: 12px;
+  gap: 8px;
+}
+.insight-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 14px;
+}
+.insight-row strong {
+  text-align: right;
+  flex-shrink: 0;
+  max-width: 53%;
+}
+.insight-hero {
+  border-radius: 18px;
+  background: linear-gradient(115deg, var(--tint), var(--muted));
+  border: 1px solid var(--line);
+  padding: 17px;
+}
+.insight-hero > span {
+  font-size: 14px;
+  color: var(--soft);
+}
+.insight-hero > strong {
+  display: block;
+  font-size: clamp(24px, 6vw, 30px);
+  letter-spacing: -0.03em;
+}
+.insight-hero > div {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 12px;
+}
+.insight-hero .insight-row strong {
+  color: var(--accent);
+  font-size: 17px;
+}
+.insight-track {
+  height: 8px;
+  background: var(--muted);
+  border-radius: 8px;
+  overflow: hidden;
+  margin-top: 5px;
+}
+.insight-track i {
+  height: 100%;
+  display: block;
+  border-radius: inherit;
+  background: var(--accent);
+}
+.insight-track .prior {
+  opacity: 0.44;
+}
+.insights .insight-tip {
+  border: 0;
+  border-radius: 14px;
+  padding: 14px;
+  background: var(--tint);
+  font-size: 14px;
+}
+.insight-tip h3 {
+  color: var(--accent);
+}
 .finance-actions {
   margin: -10px 0 12px;
   gap: 4px;

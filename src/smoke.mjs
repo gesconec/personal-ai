@@ -714,6 +714,24 @@ try {
   assert.equal(reverted.balances.find((b) => b.name === "BOG").balance, 11500);
   assert.equal(reverted.cars[0].maintenance.length, 1);
   assert.equal(reverted.cars[0].odometer, 1400);
+  const analysis = await call("life/analytics", {
+    wallet: "BOG",
+    zone: "Asia/Tbilisi",
+  });
+  assert.equal(analysis.reports[0].balance, 11500);
+  const daily = (await fromTelegram("Мой дневной бюджет на BOG?", 514)).text;
+  assert.ok(
+    daily.includes((analysis.reports[0].daily / 100).toFixed(2) + " GEL"),
+  );
+  assert.match(
+    (await fromTelegram("Финансовый прогноз на BOG", 515)).text,
+    /115\.00 GEL/u,
+  );
+  assert.equal(
+    (await call("life/garage", {})).balances.find((b) => b.name === "BOG")
+      .balance,
+    11500,
+  );
   await call("life/delete", { id: onSite.items[0].id });
   const added = await call("life/talk", {
     key: crypto.randomUUID(),
